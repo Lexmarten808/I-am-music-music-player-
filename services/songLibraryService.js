@@ -57,6 +57,15 @@ const songLibraryService = {
     return getSongManager().loadCoverOnDemand(songInstance);
   },
 
+  configureScanConcurrency(metadataWorkers, artworkWorkers) {
+    getSongManager().setScanConcurrency(metadataWorkers, artworkWorkers);
+  },
+
+  getLastScanStats() {
+    const stats = getSongManager().lastScanStats;
+    return stats ? { ...stats } : null;
+  },
+
   getDb,
   getSongManager,
 };
