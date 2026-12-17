@@ -1,7 +1,7 @@
 // React core and hooks used to create a context and run side effects.
 import React, { createContext, useEffect } from 'react';
-// Expo AV Audio API used to configure global audio behavior.
-import { Audio } from 'expo-av';
+// Expo Audio API used to configure global audio behavior.
+import { setAudioModeAsync } from 'expo-audio';
 
 // Create a context object for audio-related app state.
 export const AudioContext = createContext();
@@ -12,27 +12,16 @@ export function AudioProvider({ children }) {
     // Async setup function to configure audio mode once.
     const setupAudio = async () => {
       try {
-        // Prefer Expo constants, but fall back to numeric values if missing.
-        const interruptionModeAndroid =
-          Audio.INTERRUPTION_MODE_ANDROID_DO_NOT_MIX ?? 1;
-        // Prefer Expo constants, but fall back to numeric values if missing.
-        const interruptionModeIOS =
-          Audio.INTERRUPTION_MODE_IOS_DO_NOT_MIX ?? 1;
-
         // Apply global audio configuration for background playback.
-        await Audio.setAudioModeAsync({
-          // Keep audio active when the app goes into the background.
-          staysActiveInBackground: true,
-          // Allow playback even if the iOS device is on silent mode.
-          playsInSilentModeIOS: true,
-          // Avoid ducking other audio sources on Android.
-          shouldDuckAndroid: false,
-          // Use interruption mode constants for Android.
-          interruptionModeAndroid,
-          // Use interruption mode constants for iOS.
-          interruptionModeIOS,
-          // Do not route audio through the earpiece on Android.
-          playThroughEarpieceAndroid: false,
+        await setAudioModeAsync({
+          // Keep playback running when app is in background.
+          shouldPlayInBackground: true,
+          // Ensure silent mode does not mute playback on iOS.
+          playsInSilentMode: true,
+          // Request exclusive focus for lock screen controls/background playback.
+          interruptionMode: 'doNotMix',
+          // Do not route audio through earpiece on Android.
+          shouldRouteThroughEarpiece: false,
         });
         // Log success for debugging in development.
         console.log('Audio mode configured for background playback');

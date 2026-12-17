@@ -1,5 +1,33 @@
 import * as SQLite from 'expo-sqlite';
 
+const INSERT_OR_REPLACE_SONG_SQL =
+  'INSERT OR REPLACE INTO songs (id, title, artist, album, uri, duration, cover) VALUES (?, ?, ?, ?, ?, ?, ?);';
+
+function toSongRecord(song) {
+  return {
+    id: String(song.id || song.uri || `id_${Date.now()}`),
+    title: String(song.title || 'Unknown Title'),
+    artist: String(song.artist || 'Unknown Artist'),
+    album: String(song.album || 'Unknown Album'),
+    uri: String(song.uri || ''),
+    duration: Number(song.duration || 0),
+    cover: song.cover || null,
+  };
+}
+
+function toSongParams(song) {
+  const record = toSongRecord(song);
+  return [
+    record.id,
+    record.title,
+    record.artist,
+    record.album,
+    record.uri,
+    record.duration,
+    record.cover,
+  ];
+}
+
 // Helper that abstracts opening the SQLite database across different runtimes.
 // Some SDKs provide `openDatabaseAsync`, others only `openDatabase`.
 async function openDatabase(databaseName) {
@@ -15,7 +43,7 @@ async function openDatabase(databaseName) {
 // DatabaseManager: thin wrapper around expo-sqlite with defensive fallbacks.
 // Responsibilities:
 // - Initialize the songs table (if SQLite is available).
-// - Provide `saveSong`, `getAllSongs`, and `getSongById` with multiple API fallbacks.
+// - Provide `saveSong`, `saveSongsBatch`, `getAllSongs`, and `getSongById`.
 // - If SQLite fails or is unavailable, keep an in-memory fallback store so the app
 //   remains functional during the session.
 export default class DatabaseManager {
@@ -26,8 +54,32 @@ export default class DatabaseManager {
     this._useMemoryFallback = false;
     // In-memory fallback store for songs (used when DB not available).
     this._memorySongs = [];
+    // Serialized queue for write operations to prevent transaction contention.
+    this._writeQueue = Promise.resolve();
     // Promise that resolves when initialization completes.
     this._ready = this._init();
+  }
+
+  _enqueueWrite(task) {
+    const run = this._writeQueue.then(task, task);
+    this._writeQueue = run.catch(() => {});
+    return run;
+  }
+
+  _saveSongsToMemory(songs) {
+    for (const song of songs) {
+      if (!song) continue;
+      try {
+        const entry = toSongRecord(song);
+        const existing = this._memorySongs.find(
+          s => s.id === entry.id || (entry.uri && s.uri === entry.uri)
+        );
+        if (existing) Object.assign(existing, entry);
+        else this._memorySongs.push(entry);
+      } catch (memErr) {
+        console.warn('Memory saveSong failed', memErr);
+      }
+    }
   }
 
   // Initialize DB and create the `songs` table. This method is defensive and
@@ -53,6 +105,13 @@ export default class DatabaseManager {
     );`;
 
     try {
+      // Enable WAL mode when supported to improve concurrent read/write throughput.
+      if (typeof this.db.execAsync === 'function') {
+        try {
+          await this.db.execAsync('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
+        } catch {}
+      }
+
       // Preferred async API (some wrappers add `runAsync`).
       if (typeof this.db.runAsync === 'function') {
         await this.db.runAsync(create, []);
@@ -86,70 +145,127 @@ export default class DatabaseManager {
     }
   }
 
-  // Save or update a song record. Uses memory fallback when needed and
+  async _writeSingleSong(song) {
+    const params = toSongParams(song);
+
+    if (typeof this.db.runAsync === 'function') {
+      await this.db.runAsync(INSERT_OR_REPLACE_SONG_SQL, params);
+      return;
+    }
+
+    if (typeof this.db.execAsync === 'function') {
+      await this.db.execAsync(INSERT_OR_REPLACE_SONG_SQL, params);
+      return;
+    }
+
+    if (this.db.transaction) {
+      await new Promise((res, rej) =>
+        this.db.transaction(tx =>
+          tx.executeSql(INSERT_OR_REPLACE_SONG_SQL, params, () => res(true), (_, err) => rej(err))
+        )
+      );
+      return;
+    }
+
+    throw new Error('No usable DB write API');
+  }
+
+  // Save or update a single song record. Uses memory fallback when needed and
   // tries multiple write APIs for maximum compatibility.
   async saveSong(song) {
     await this._ready;
     if (!song) return;
 
-    // Memory fallback path: keep a sanitized copy in _memorySongs.
     if (this._useMemoryFallback || !this.db) {
-      try {
-        const existing = this._memorySongs.find(s => s.id === song.id || s.uri === song.uri);
-        const entry = {
-          id: String(song.id || song.uri || Date.now()),
-          title: String(song.title || 'Unknown Title'),
-          artist: String(song.artist || 'Unknown Artist'),
-          album: String(song.album || 'Unknown Album'),
-          uri: String(song.uri || ''),
-          duration: Number(song.duration || 0),
-          cover: song.cover || null,
-        };
-        if (existing) Object.assign(existing, entry);
-        else this._memorySongs.push(entry);
-      } catch (memErr) {
-        console.warn('Memory saveSong failed', memErr);
-      }
+      this._saveSongsToMemory([song]);
       return;
     }
 
-    // Prepare parameters for SQL insertion with safe fallbacks.
-    const params = [
-      String(song.id || song.uri || `id_${Date.now()}`),
-      String(song.title || 'Unknown Title'),
-      String(song.artist || 'Unknown Artist'),
-      String(song.album || 'Unknown Album'),
-      String(song.uri || ''),
-      Number(song.duration || 0),
-      song.cover || null,
-    ];
-
-    const sql = 'INSERT OR REPLACE INTO songs (id, title, artist, album, uri, duration, cover) VALUES (?, ?, ?, ?, ?, ?, ?);';
-
-    try {
-      // Try a variety of write APIs depending on what the DB wrapper offers.
-      if (typeof this.db.runAsync === 'function') {
-        await this.db.runAsync(sql, params);
-        return;
+    return this._enqueueWrite(async () => {
+      try {
+        await this._writeSingleSong(song);
+      } catch (error) {
+        // If writing fails, log the error but do not throw — calling code shouldn't crash.
+        console.error('DB Save Error:', error && (error.message || error));
       }
+    });
+  }
 
-      if (typeof this.db.execAsync === 'function') {
-        await this.db.execAsync(sql, params);
-        return;
-      }
+  // Save or update multiple song records in a single SQLite transaction.
+  async saveSongsBatch(songs) {
+    await this._ready;
+    const validSongs = Array.isArray(songs) ? songs.filter(Boolean) : [];
+    if (!validSongs.length) return;
 
-      if (this.db.transaction) {
-        await new Promise((res, rej) =>
-          this.db.transaction(tx => tx.executeSql(sql, params, () => res(true), (_, err) => rej(err)))
-        );
-        return;
-      }
-
-      throw new Error('No usable DB write API');
-    } catch (error) {
-      // If writing fails, log the error but do not throw — calling code shouldn't crash.
-      console.error('DB Save Error:', error && (error.message || error));
+    if (this._useMemoryFallback || !this.db) {
+      this._saveSongsToMemory(validSongs);
+      return;
     }
+
+    return this._enqueueWrite(async () => {
+      try {
+        if (typeof this.db.withExclusiveTransactionAsync === 'function') {
+          await this.db.withExclusiveTransactionAsync(async (txn) => {
+            if (typeof txn.prepareAsync === 'function') {
+              const stmt = await txn.prepareAsync(INSERT_OR_REPLACE_SONG_SQL);
+              try {
+                for (const song of validSongs) {
+                  await stmt.executeAsync(toSongParams(song));
+                }
+              } finally {
+                await stmt.finalizeAsync();
+              }
+            } else {
+              for (const song of validSongs) {
+                await txn.runAsync(INSERT_OR_REPLACE_SONG_SQL, toSongParams(song));
+              }
+            }
+          });
+          return;
+        }
+
+        if (typeof this.db.withTransactionAsync === 'function') {
+          await this.db.withTransactionAsync(async () => {
+            if (typeof this.db.prepareAsync === 'function') {
+              const stmt = await this.db.prepareAsync(INSERT_OR_REPLACE_SONG_SQL);
+              try {
+                for (const song of validSongs) {
+                  await stmt.executeAsync(toSongParams(song));
+                }
+              } finally {
+                await stmt.finalizeAsync();
+              }
+            } else {
+              for (const song of validSongs) {
+                await this.db.runAsync(INSERT_OR_REPLACE_SONG_SQL, toSongParams(song));
+              }
+            }
+          });
+          return;
+        }
+
+        if (this.db.transaction) {
+          await new Promise((res, rej) =>
+            this.db.transaction(
+              tx => {
+                for (const song of validSongs) {
+                  tx.executeSql(INSERT_OR_REPLACE_SONG_SQL, toSongParams(song));
+                }
+              },
+              err => rej(err),
+              () => res(true)
+            )
+          );
+          return;
+        }
+
+        for (const song of validSongs) {
+          await this._writeSingleSong(song);
+        }
+      } catch (error) {
+        console.error('DB Batch Save Error:', error && (error.message || error));
+      }
+    });
   }
 
   // Retrieve all saved songs. Returns memory cache on errors.

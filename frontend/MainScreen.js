@@ -37,7 +37,7 @@ export default function MainScreen() {
   const [isSeeking, setIsSeeking] = useState(false);
   const [seekPosition, setSeekPosition] = useState(0);
   const { state: playback, actions: playbackActions } = usePlayback();
-  const { songs, scanning, scanFolder, reload, loadCover } = useMusicLibrary();
+  const { songs, scanning, scanFolder, reload, loadCover, setSongs } = useMusicLibrary();
   const player = usePlayerControls();
 
   const currentSong = songs.find(s => String(s.id) === String(playback.activeSongId)) || null;
@@ -280,7 +280,7 @@ const processVisibleItems = async () => {
   const getItemLayout = (_data, index) => ({ length: ITEM_HEIGHT, offset: ITEM_HEIGHT * index, index });
   return (
     <View style={styles.container}>
-      <Text style={styles.header}>Mi Reproductor</Text>
+      <Text style={styles.header}>I am music</Text>
       <Text style={{color: '#ccc', textAlign: 'center', marginBottom: 8}}>Songs: {scanCount}</Text>
       
       <TouchableOpacity style={styles.button} onPress={seleccionarCarpeta}>

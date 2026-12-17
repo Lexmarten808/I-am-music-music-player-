@@ -17,6 +17,7 @@ const playerService = {
     ensureSong(song, 'play');
     return song.play();
   },
+
   pause: async (song) => {
     ensureSong(song, 'pause');
     return song.pause();

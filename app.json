@@ -2,8 +2,8 @@
   "expo": {
     "name": "I am music",
     "slug": "i-am-music",
+    "scheme": "iammusic",
     "version": "0.1.0",
-    "icon": "./assets/app_icon_v1.png",
     "orientation": "portrait",
     "userInterfaceStyle": "light",
     "assetBundlePatterns": [
@@ -25,7 +25,7 @@
         "FOREGROUND_SERVICE_AUDIO",
         "android.permission.WAKE_LOCK"
       ],
-      "package": "com.iammusic"
+      "package": "com.brandon_lasprilla.iammusic"
     },
     "web": {
       "plugins": [
@@ -36,7 +36,15 @@
       "expo-audio",
       "expo-video",
       "expo-sqlite",
-      "expo-font"
+      "expo-font",
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "kotlinVersion": "2.0.21"
+          }
+        }
+      ]
     ],
     "extra": {
       "eas": {
