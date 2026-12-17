@@ -1,7 +1,42 @@
 import * as SQLite from 'expo-sqlite';
 
-const INSERT_OR_REPLACE_SONG_SQL =
-  'INSERT OR REPLACE INTO songs (id, title, artist, album, uri, duration, cover) VALUES (?, ?, ?, ?, ?, ?, ?);';
+const UPSERT_SONG_SQL =
+  `INSERT INTO songs (id, title, artist, album, uri, duration, cover)
+   VALUES (?, ?, ?, ?, ?, ?, ?)
+   ON CONFLICT(id) DO UPDATE SET
+     title = CASE
+       WHEN excluded.title IS NOT NULL AND TRIM(excluded.title) <> ''
+         AND LOWER(excluded.title) NOT IN ('unknown title', 'unkwown title', 'loading...')
+         THEN excluded.title
+       WHEN songs.title IS NULL OR TRIM(songs.title) = '' THEN excluded.title
+       ELSE songs.title
+     END,
+     artist = CASE
+       WHEN excluded.artist IS NOT NULL AND TRIM(excluded.artist) <> ''
+         AND LOWER(excluded.artist) NOT IN ('unknown artist', 'loading...')
+         THEN excluded.artist
+       WHEN songs.artist IS NULL OR TRIM(songs.artist) = '' THEN excluded.artist
+       ELSE songs.artist
+     END,
+     album = CASE
+       WHEN excluded.album IS NOT NULL AND TRIM(excluded.album) <> ''
+         AND LOWER(excluded.album) NOT IN ('unknown album', 'loading...')
+         THEN excluded.album
+       WHEN songs.album IS NULL OR TRIM(songs.album) = '' THEN excluded.album
+       ELSE songs.album
+     END,
+     uri = CASE
+       WHEN excluded.uri IS NOT NULL AND TRIM(excluded.uri) <> '' THEN excluded.uri
+       ELSE songs.uri
+     END,
+     duration = CASE
+       WHEN excluded.duration > 0 THEN excluded.duration
+       ELSE songs.duration
+     END,
+     cover = CASE
+       WHEN excluded.cover IS NOT NULL AND TRIM(excluded.cover) <> '' THEN excluded.cover
+       ELSE songs.cover
+     END;`;
 
 function toSongRecord(song) {
   return {
@@ -26,6 +61,34 @@ function toSongParams(song) {
     record.duration,
     record.cover,
   ];
+}
+
+function mergeMemoryRecord(existing, entry) {
+  const isBetter = (value, placeholders) =>
+    typeof value === 'string' &&
+    value.trim().length > 0 &&
+    !placeholders.includes(value.trim().toLowerCase());
+
+  return {
+    ...entry,
+    title: isBetter(entry.title, ['unknown title', 'unkwown title', 'loading...'])
+      ? entry.title
+      : isBetter(existing.title, ['unknown title', 'unkwown title', 'loading...'])
+        ? existing.title
+        : entry.title,
+    artist: isBetter(entry.artist, ['unknown artist', 'loading...'])
+      ? entry.artist
+      : isBetter(existing.artist, ['unknown artist', 'loading...'])
+        ? existing.artist
+        : entry.artist,
+    album: isBetter(entry.album, ['unknown album', 'loading...'])
+      ? entry.album
+      : isBetter(existing.album, ['unknown album', 'loading...'])
+        ? existing.album
+        : entry.album,
+    duration: entry.duration > 0 ? entry.duration : existing.duration,
+    cover: entry.cover || existing.cover,
+  };
 }
 
 // Helper that abstracts opening the SQLite database across different runtimes.
@@ -74,7 +137,7 @@ export default class DatabaseManager {
         const existing = this._memorySongs.find(
           s => s.id === entry.id || (entry.uri && s.uri === entry.uri)
         );
-        if (existing) Object.assign(existing, entry);
+        if (existing) Object.assign(existing, mergeMemoryRecord(existing, entry));
         else this._memorySongs.push(entry);
       } catch (memErr) {
         console.warn('Memory saveSong failed', memErr);
@@ -149,19 +212,19 @@ export default class DatabaseManager {
     const params = toSongParams(song);
 
     if (typeof this.db.runAsync === 'function') {
-      await this.db.runAsync(INSERT_OR_REPLACE_SONG_SQL, params);
+      await this.db.runAsync(UPSERT_SONG_SQL, params);
       return;
     }
 
     if (typeof this.db.execAsync === 'function') {
-      await this.db.execAsync(INSERT_OR_REPLACE_SONG_SQL, params);
+      await this.db.execAsync(UPSERT_SONG_SQL, params);
       return;
     }
 
     if (this.db.transaction) {
       await new Promise((res, rej) =>
         this.db.transaction(tx =>
-          tx.executeSql(INSERT_OR_REPLACE_SONG_SQL, params, () => res(true), (_, err) => rej(err))
+          tx.executeSql(UPSERT_SONG_SQL, params, () => res(true), (_, err) => rej(err))
         )
       );
       return;
@@ -195,11 +258,11 @@ export default class DatabaseManager {
   async saveSongsBatch(songs) {
     await this._ready;
     const validSongs = Array.isArray(songs) ? songs.filter(Boolean) : [];
-    if (!validSongs.length) return;
+    if (!validSongs.length) return true;
 
     if (this._useMemoryFallback || !this.db) {
       this._saveSongsToMemory(validSongs);
-      return;
+      return true;
     }
 
     return this._enqueueWrite(async () => {
@@ -207,7 +270,7 @@ export default class DatabaseManager {
         if (typeof this.db.withExclusiveTransactionAsync === 'function') {
           await this.db.withExclusiveTransactionAsync(async (txn) => {
             if (typeof txn.prepareAsync === 'function') {
-              const stmt = await txn.prepareAsync(INSERT_OR_REPLACE_SONG_SQL);
+              const stmt = await txn.prepareAsync(UPSERT_SONG_SQL);
               try {
                 for (const song of validSongs) {
                   await stmt.executeAsync(toSongParams(song));
@@ -217,17 +280,17 @@ export default class DatabaseManager {
               }
             } else {
               for (const song of validSongs) {
-                await txn.runAsync(INSERT_OR_REPLACE_SONG_SQL, toSongParams(song));
+                await txn.runAsync(UPSERT_SONG_SQL, toSongParams(song));
               }
             }
           });
-          return;
+          return true;
         }
 
         if (typeof this.db.withTransactionAsync === 'function') {
           await this.db.withTransactionAsync(async () => {
             if (typeof this.db.prepareAsync === 'function') {
-              const stmt = await this.db.prepareAsync(INSERT_OR_REPLACE_SONG_SQL);
+              const stmt = await this.db.prepareAsync(UPSERT_SONG_SQL);
               try {
                 for (const song of validSongs) {
                   await stmt.executeAsync(toSongParams(song));
@@ -237,11 +300,11 @@ export default class DatabaseManager {
               }
             } else {
               for (const song of validSongs) {
-                await this.db.runAsync(INSERT_OR_REPLACE_SONG_SQL, toSongParams(song));
+                await this.db.runAsync(UPSERT_SONG_SQL, toSongParams(song));
               }
             }
           });
-          return;
+          return true;
         }
 
         if (this.db.transaction) {
@@ -249,21 +312,23 @@ export default class DatabaseManager {
             this.db.transaction(
               tx => {
                 for (const song of validSongs) {
-                  tx.executeSql(INSERT_OR_REPLACE_SONG_SQL, toSongParams(song));
+                  tx.executeSql(UPSERT_SONG_SQL, toSongParams(song));
                 }
               },
               err => rej(err),
               () => res(true)
             )
           );
-          return;
+          return true;
         }
 
         for (const song of validSongs) {
           await this._writeSingleSong(song);
         }
+        return true;
       } catch (error) {
         console.error('DB Batch Save Error:', error && (error.message || error));
+        return false;
       }
     });
   }
