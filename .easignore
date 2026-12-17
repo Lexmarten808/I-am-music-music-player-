@@ -12,3 +12,7 @@ coverage/
 *.jks
 *.bak
 thumbs.db
+
+# Exclude Android build artifacts with absolute paths; let EAS regenerate them
+android/build/
+.gradle/
