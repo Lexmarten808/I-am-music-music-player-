@@ -2,7 +2,8 @@
   "expo": {
     "name": "I am music",
     "slug": "i-am-music",
-    "version": "1.0.0",
+    "scheme": "iammusic",
+    "version": "0.1.0",
     "orientation": "portrait",
     "userInterfaceStyle": "light",
     "assetBundlePatterns": [
@@ -35,14 +36,15 @@
       "expo-audio",
       "expo-video",
       "expo-sqlite",
+      "expo-font",
       [
-        "expo-av",
+        "expo-build-properties",
         {
-          "microphonePermission": "Allow $(PRODUCT_NAME) to access your microphone",
-          "enableBackgroundAudio": true
+          "android": {
+            "kotlinVersion": "2.0.21"
+          }
         }
-      ],
-      "expo-font"
+      ]
     ],
     "extra": {
       "eas": {
