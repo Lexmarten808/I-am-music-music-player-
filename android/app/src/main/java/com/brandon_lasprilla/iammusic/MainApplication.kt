@@ -1,4 +1,4 @@
-package com.iammusic
+package com.brandon_lasprilla.iammusic
 
 import android.app.Application
 import android.content.res.Configuration

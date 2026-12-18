@@ -63,60 +63,30 @@ function toSongParams(song) {
   ];
 }
 
-function mergeMemoryRecord(existing, entry) {
-  const isBetter = (value, placeholders) =>
-    typeof value === 'string' &&
-    value.trim().length > 0 &&
-    !placeholders.includes(value.trim().toLowerCase());
-
-  return {
-    ...entry,
-    title: isBetter(entry.title, ['unknown title', 'unkwown title', 'loading...'])
-      ? entry.title
-      : isBetter(existing.title, ['unknown title', 'unkwown title', 'loading...'])
-        ? existing.title
-        : entry.title,
-    artist: isBetter(entry.artist, ['unknown artist', 'loading...'])
-      ? entry.artist
-      : isBetter(existing.artist, ['unknown artist', 'loading...'])
-        ? existing.artist
-        : entry.artist,
-    album: isBetter(entry.album, ['unknown album', 'loading...'])
-      ? entry.album
-      : isBetter(existing.album, ['unknown album', 'loading...'])
-        ? existing.album
-        : entry.album,
-    duration: entry.duration > 0 ? entry.duration : existing.duration,
-    cover: entry.cover || existing.cover,
-  };
-}
-
 // Helper that abstracts opening the SQLite database across different runtimes.
 // Some SDKs provide `openDatabaseAsync`, others only `openDatabase`.
 async function openDatabase(databaseName) {
+  const options = { useNewConnection: true };
   if (typeof SQLite.openDatabaseAsync === 'function') {
-    return await SQLite.openDatabaseAsync(databaseName);
+    return await SQLite.openDatabaseAsync(databaseName, options);
   }
   if (typeof SQLite.openDatabase === 'function') {
-    return SQLite.openDatabase(databaseName);
+    return SQLite.openDatabase(databaseName, options);
   }
   throw new Error('No compatible SQLite open function found');
 }
 
-// DatabaseManager: thin wrapper around expo-sqlite with defensive fallbacks.
+// DatabaseManager: persistent storage wrapper around expo-sqlite.
 // Responsibilities:
-// - Initialize the songs table (if SQLite is available).
+// - Initialize the songs table and expose initialization status.
 // - Provide `saveSong`, `saveSongsBatch`, `getAllSongs`, and `getSongById`.
-// - If SQLite fails or is unavailable, keep an in-memory fallback store so the app
-//   remains functional during the session.
+// - Propagate persistence failures rather than hiding them behind volatile storage.
 export default class DatabaseManager {
   constructor() {
-    // The underlying DB handle (may be null if fallback is used).
+    // The underlying persistent SQLite handle.
     this.db = null;
-    // When true, use the in-memory array instead of the native DB.
-    this._useMemoryFallback = false;
-    // In-memory fallback store for songs (used when DB not available).
-    this._memorySongs = [];
+    this.initializationError = null;
+    this.isPersistent = false;
     // Serialized queue for write operations to prevent transaction contention.
     this._writeQueue = Promise.resolve();
     // Promise that resolves when initialization completes.
@@ -129,56 +99,54 @@ export default class DatabaseManager {
     return run;
   }
 
-  _saveSongsToMemory(songs) {
-    for (const song of songs) {
-      if (!song) continue;
-      try {
-        const entry = toSongRecord(song);
-        const existing = this._memorySongs.find(
-          s => s.id === entry.id || (entry.uri && s.uri === entry.uri)
-        );
-        if (existing) Object.assign(existing, mergeMemoryRecord(existing, entry));
-        else this._memorySongs.push(entry);
-      } catch (memErr) {
-        console.warn('Memory saveSong failed', memErr);
-      }
-    }
+  async _ensureReady() {
+    const initialized = await this._ready;
+    if (initialized && this.db) return;
+
+    const error = new Error(
+      'SQLite is unavailable; music library data was not persisted.'
+    );
+    if (this.initializationError) error.cause = this.initializationError;
+    throw error;
   }
 
-  // Initialize DB and create the `songs` table. This method is defensive and
-  // tries multiple API entry points that different SQLite wrappers expose.
+  async getPersistenceStatus() {
+    const initialized = await this._ready;
+    return {
+      ready: initialized,
+      persistent: initialized && !!this.db,
+      error: this.initializationError?.message || null,
+    };
+  }
+
+  // Initialize the persistent DB and create the `songs` table.
   async _init() {
     try {
       this.db = await openDatabase('music_player.db');
-    } catch (e) {
-      // If opening the DB fails, enable memory fallback and continue.
-      console.error('SQLite open failed:', e);
-      this._useMemoryFallback = true;
-      return true;
-    }
+      const create = `CREATE TABLE IF NOT EXISTS songs (
+        id TEXT PRIMARY KEY NOT NULL,
+        title TEXT,
+        artist TEXT,
+        album TEXT,
+        uri TEXT,
+        duration REAL,
+        cover TEXT
+      );`;
 
-    const create = `CREATE TABLE IF NOT EXISTS songs (
-      id TEXT PRIMARY KEY NOT NULL,
-      title TEXT,
-      artist TEXT,
-      album TEXT,
-      uri TEXT,
-      duration REAL,
-      cover TEXT
-    );`;
-
-    try {
       // Enable WAL mode when supported to improve concurrent read/write throughput.
       if (typeof this.db.execAsync === 'function') {
         try {
           await this.db.execAsync('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
-        } catch {}
+        } catch (error) {
+          console.warn('SQLite optimization pragma failed:', error);
+        }
       }
 
       // Preferred async API (some wrappers add `runAsync`).
       if (typeof this.db.runAsync === 'function') {
         await this.db.runAsync(create, []);
         console.log('Database initialized with runAsync');
+        this.isPersistent = true;
         return true;
       }
 
@@ -186,6 +154,7 @@ export default class DatabaseManager {
       if (typeof this.db.execAsync === 'function') {
         await this.db.execAsync(create);
         console.log('Database initialized with execAsync');
+        this.isPersistent = true;
         return true;
       }
 
@@ -195,16 +164,16 @@ export default class DatabaseManager {
           this.db.transaction(tx => tx.executeSql(create, [], () => res(true), (_, err) => rej(err)))
         );
         console.log('Database initialized with transaction/executeSql');
+        this.isPersistent = true;
         return true;
       }
 
       throw new Error('No usable DB init API');
-    } catch (e) {
-      // If table creation fails, fall back to in-memory storage for resilience.
-      console.error('DB init failed, enabling memory fallback:', e);
-      this._useMemoryFallback = true;
-      this._memorySongs = [];
-      return true;
+    } catch (error) {
+      this.initializationError = error;
+      this.isPersistent = false;
+      console.error('SQLite initialization failed; persistence unavailable:', error);
+      return false;
     }
   }
 
@@ -233,37 +202,27 @@ export default class DatabaseManager {
     throw new Error('No usable DB write API');
   }
 
-  // Save or update a single song record. Uses memory fallback when needed and
-  // tries multiple write APIs for maximum compatibility.
+  // Save or update a single song record in persistent SQLite storage.
   async saveSong(song) {
-    await this._ready;
-    if (!song) return;
-
-    if (this._useMemoryFallback || !this.db) {
-      this._saveSongsToMemory([song]);
-      return;
-    }
+    await this._ensureReady();
+    if (!song) throw new TypeError('Cannot persist an empty song record');
 
     return this._enqueueWrite(async () => {
       try {
         await this._writeSingleSong(song);
+        return true;
       } catch (error) {
-        // If writing fails, log the error but do not throw — calling code shouldn't crash.
         console.error('DB Save Error:', error && (error.message || error));
+        throw error;
       }
     });
   }
 
   // Save or update multiple song records in a single SQLite transaction.
   async saveSongsBatch(songs) {
-    await this._ready;
+    await this._ensureReady();
     const validSongs = Array.isArray(songs) ? songs.filter(Boolean) : [];
     if (!validSongs.length) return true;
-
-    if (this._useMemoryFallback || !this.db) {
-      this._saveSongsToMemory(validSongs);
-      return true;
-    }
 
     return this._enqueueWrite(async () => {
       try {
@@ -328,19 +287,15 @@ export default class DatabaseManager {
         return true;
       } catch (error) {
         console.error('DB Batch Save Error:', error && (error.message || error));
-        return false;
+        throw error;
       }
     });
   }
 
-  // Retrieve all saved songs. Returns memory cache on errors.
+  // Retrieve all songs from persistent SQLite storage.
   async getAllSongs() {
-    await this._ready;
+    await this._ensureReady();
     try {
-      if (this._useMemoryFallback || !this.db) {
-        return Array.from(this._memorySongs);
-      }
-
       // If DB wrapper provides a helper, use it.
       if (typeof this.db.getAllAsync === 'function') {
         return await this.db.getAllAsync('SELECT * FROM songs');
@@ -392,20 +347,15 @@ export default class DatabaseManager {
 
       throw new Error('No usable DB read API');
     } catch (error) {
-      // On any error, log and return in-memory cache so the app can continue.
       console.error('Error getting songs:', error);
-      return Array.from(this._memorySongs);
+      throw error;
     }
   }
 
   // Retrieve a single song by id. Tries multiple APIs and shapes like getAllSongs.
   async getSongById(id) {
-    await this._ready;
+    await this._ensureReady();
     try {
-      if (this._useMemoryFallback || !this.db) {
-        return this._memorySongs.find(s => s.id === id) || null;
-      }
-
       if (typeof this.db.getFirstAsync === 'function') {
         return await this.db.getFirstAsync('SELECT * FROM songs WHERE id = ?', [id]);
       }
@@ -447,8 +397,8 @@ export default class DatabaseManager {
 
       return null;
     } catch (error) {
-      console.warn('Error getting song by id:', error);
-      return null;
+      console.error('Error getting song by id:', error);
+      throw error;
     }
   }
 }

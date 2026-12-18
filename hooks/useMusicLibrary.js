@@ -32,23 +32,41 @@ export default function useMusicLibrary() {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
+
     const restore = async () => {
       const cachedSongs = await songLibraryService.loadFromCache();
-      if (cachedSongs.length) {
-        setSongs(cachedSongs);
-        return;
-      }
+      if (cancelled) return;
+      setSongs(cachedSongs);
+
+      const needsRepair = cachedSongs.some(song =>
+        songLibraryService.hasIncompleteMetadata(song)
+      );
+      if (cachedSongs.length && !needsRepair) return;
 
       const lastFolder = await AsyncStorage.getItem('last_music_folder');
       if (lastFolder) {
-        const restoredSongs = await songLibraryService.scanFolder(lastFolder, (list) => {
-          setSongs(Array.isArray(list) ? list : []);
-        });
-        setSongs(restoredSongs);
+        setScanning(true);
+        try {
+          const restoredSongs = await songLibraryService.scanFolder(
+            lastFolder,
+            list => {
+              if (!cancelled) setSongs(Array.isArray(list) ? list : []);
+            }
+          );
+          if (!cancelled) setSongs(restoredSongs);
+        } finally {
+          if (!cancelled) setScanning(false);
+        }
       }
     };
 
-    restore().catch(() => {});
+    restore().catch(error => {
+      console.error('Music library restore failed:', error);
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [reload]);
 
   return {
