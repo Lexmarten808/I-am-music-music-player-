@@ -16,20 +16,106 @@ if (typeof globalThis.Buffer !== 'function') {
 // Storage key for persisting the last selected folder URI.
 const LAST_FOLDER_KEY = 'last_music_folder';
 
-// Metadata chunk sizes and safety bounds for efficient tag reading.
-// 128 KB from the start of the file (covers most ID3v2 tags).
-const START_CHUNK = 128 * 1024;
+// Start with a smaller prefix, then extend to the declared ID3v2 tag size.
+const START_CHUNK = 16 * 1024;
+const ID3_HEADER_BYTES = 10;
 // Upper bound for ID3v2 header reads (prevents OOM on oversized/corrupt tags).
 const MAX_ID3V2_BYTES = 2 * 1024 * 1024;
 // ID3v1 tags are always stored in the final 128 bytes of an audio file.
 const ID3V1_BYTES = 128;
-// Number of concurrent workers for metadata extraction (Android safe limit).
-const CONCURRENCY = 4;
 // Number of songs persisted per SQLite transaction batch.
 const DB_BATCH_SIZE = 50;
+const DEFAULT_SCAN_CONCURRENCY = 4;
+const MAX_SCAN_CONCURRENCY = 8;
+const DEFAULT_ARTWORK_CONCURRENCY = 1;
+const FILE_OPERATION_TIMEOUT_MS = 20000;
+const BASIC_TAGS = ['title', 'artist', 'album'];
+const ARTWORK_TAGS = ['picture'];
+const SCAN_FINGERPRINTS_KEY = 'music_scan_fingerprints';
 // Storage Access Framework and FileSystem APIs from expo-file-system/legacy.
 const SAF = LegacyFileSystem.StorageAccessFramework;
 const FS = LegacyFileSystem;
+
+function now() {
+  return globalThis.performance?.now?.() ?? Date.now();
+}
+
+function boundedConcurrency(value, fallback, max = MAX_SCAN_CONCURRENCY) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed)
+    ? Math.max(1, Math.min(max, Math.floor(parsed)))
+    : fallback;
+}
+
+function boundedTimeout(value, fallback) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed)
+    ? Math.max(1000, Math.min(120000, Math.floor(parsed)))
+    : fallback;
+}
+
+function withTimeout(promise, timeoutMs, operation) {
+  let timeoutId;
+  const timeout = new Promise((_, reject) => {
+    timeoutId = setTimeout(() => reject(new Error(`${operation} timed out`)), timeoutMs);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timeoutId));
+}
+
+function isUsefulMetadata(value, placeholders = []) {
+  return typeof value === 'string' &&
+    value.trim().length > 0 &&
+    !placeholders.includes(value.trim().toLowerCase());
+}
+
+function hasReusableTitle(title, uri) {
+  const normalizedTitle = String(title || '').trim().toLowerCase();
+  const filenameTitle = decodeFilename(uri).trim().toLowerCase();
+  return isUsefulMetadata(title, ['unknown title', 'unkwown title', 'loading...']) &&
+    normalizedTitle !== filenameTitle;
+}
+
+function hasReusableMetadata(record) {
+  return !!record &&
+    hasReusableTitle(record.title, record.uri || record.id) &&
+    isUsefulMetadata(record.artist, ['unknown artist', 'loading...']) &&
+    isUsefulMetadata(record.album, ['unknown album', 'loading...']);
+}
+
+function createFingerprint(info) {
+  const size = Number.isFinite(info?.size) && info.size > 0 ? info.size : null;
+  const modificationTime =
+    Number.isFinite(info?.modificationTime) && info.modificationTime > 0
+      ? info.modificationTime
+      : null;
+  return size !== null || modificationTime !== null
+    ? { size, modificationTime }
+    : null;
+}
+
+function compareFingerprints(previous, current) {
+  if (!previous || !current) return null;
+
+  if (
+    Number.isFinite(previous.size) &&
+    Number.isFinite(current.size) &&
+    previous.size !== current.size
+  ) {
+    return false;
+  }
+  if (
+    Number.isFinite(previous.modificationTime) &&
+    Number.isFinite(current.modificationTime) &&
+    previous.modificationTime !== current.modificationTime
+  ) {
+    return false;
+  }
+
+  return (
+    (Number.isFinite(previous.size) && Number.isFinite(current.size)) ||
+    (Number.isFinite(previous.modificationTime) && Number.isFinite(current.modificationTime))
+  ) ? true : null;
+}
 
 function hashString(value) {
   let hash = 0x811c9dc5;
@@ -46,7 +132,13 @@ function getCacheDirectory() {
   return FS.cacheDirectory.endsWith('/') ? FS.cacheDirectory : `${FS.cacheDirectory}/`;
 }
 
-async function writeBase64ArtworkToCache(cacheKey, base64, formatOrMime) {
+async function writeBase64ArtworkToCache(
+  cacheKey,
+  base64,
+  formatOrMime,
+  overwrite = false,
+  timeoutMs = FILE_OPERATION_TIMEOUT_MS
+) {
   try {
     if (!base64) return null;
     const cacheDir = getCacheDirectory();
@@ -55,12 +147,21 @@ async function writeBase64ArtworkToCache(cacheKey, base64, formatOrMime) {
     const ext = String(formatOrMime || '').toLowerCase().includes('png') ? 'png' : 'jpg';
     const filePath = `${cacheDir}cover_${hashString(cacheKey || 'artwork')}.${ext}`;
 
-    const info = await FS.getInfoAsync(filePath);
-    if (!info?.exists) {
-      await FS.writeAsStringAsync(filePath, base64, {
-        encoding: FS.EncodingType.Base64,
-      });
+    if (!overwrite) {
+      const info = await withTimeout(
+        FS.getInfoAsync(filePath),
+        timeoutMs,
+        'Artwork cache lookup'
+      );
+      if (info?.exists) return filePath;
     }
+    await withTimeout(
+      FS.writeAsStringAsync(filePath, base64, {
+        encoding: FS.EncodingType.Base64,
+      }),
+      timeoutMs,
+      'Artwork cache write'
+    );
     return filePath;
   } catch (e) {
     console.warn('writeBase64ArtworkToCache failed:', e);
@@ -68,10 +169,18 @@ async function writeBase64ArtworkToCache(cacheKey, base64, formatOrMime) {
   }
 }
 
-async function cacheArtworkFromPicture(cacheKey, picture) {
+async function cacheArtworkFromPicture(cacheKey, picture, overwrite, timeoutMs, metrics) {
   if (!picture?.data) return null;
+  const conversionStartedAt = now();
   const base64 = Buffer.from(picture.data).toString('base64');
-  return writeBase64ArtworkToCache(cacheKey, base64, picture.format);
+  if (metrics) metrics.metadataConversionMs += now() - conversionStartedAt;
+  return writeBase64ArtworkToCache(
+    cacheKey,
+    base64,
+    picture.format,
+    overwrite,
+    timeoutMs
+  );
 }
 
 async function cacheArtworkFromDataUri(cacheKey, coverUri) {
@@ -88,7 +197,7 @@ async function cacheArtworkFromDataUri(cacheKey, coverUri) {
 }
 
 function getId3v2TotalSize(buf) {
-  if (!buf || buf.length < 10) return 0;
+  if (!buf || buf.length < ID3_HEADER_BYTES) return 0;
   if (buf[0] !== 0x49 || buf[1] !== 0x44 || buf[2] !== 0x33) return 0;
   const syncSafe =
     ((buf[6] & 0x7f) << 21) |
@@ -96,11 +205,78 @@ function getId3v2TotalSize(buf) {
     ((buf[8] & 0x7f) << 7) |
     (buf[9] & 0x7f);
   const footerSize = (buf[5] & 0x10) ? 10 : 0;
-  return 10 + syncSafe + footerSize;
+  return ID3_HEADER_BYTES + syncSafe + footerSize;
+}
+
+function hasId3v2PictureFrame(buffer) {
+  const totalSize = getId3v2TotalSize(buffer);
+  if (!totalSize || buffer.length < ID3_HEADER_BYTES) return false;
+
+  const version = buffer[3];
+  if (version < 2 || version > 4) return false;
+  const end = Math.min(buffer.length, totalSize);
+  const idLength = version === 2 ? 3 : 4;
+  const headerLength = version === 2 ? 6 : 10;
+  let offset = ID3_HEADER_BYTES;
+
+  if (buffer[5] & 0x40) {
+    if (version === 4) {
+      if (offset + 4 > end) return false;
+      const extendedSize =
+        ((buffer[offset] & 0x7f) << 21) |
+        ((buffer[offset + 1] & 0x7f) << 14) |
+        ((buffer[offset + 2] & 0x7f) << 7) |
+        (buffer[offset + 3] & 0x7f);
+      offset += extendedSize;
+    } else if (version === 3) {
+      if (offset + 4 > end) return false;
+      const extendedSize =
+        (buffer[offset] << 24) |
+        (buffer[offset + 1] << 16) |
+        (buffer[offset + 2] << 8) |
+        buffer[offset + 3];
+      offset += (extendedSize >>> 0) + 4;
+    }
+  }
+
+  while (offset + headerLength <= end) {
+    const frameId = buffer.toString('ascii', offset, offset + idLength);
+    if (!/^[A-Z0-9]+$/.test(frameId)) return false;
+
+    let frameSize;
+    if (version === 2) {
+      frameSize =
+        (buffer[offset + 3] << 16) |
+        (buffer[offset + 4] << 8) |
+        buffer[offset + 5];
+    } else if (version === 4) {
+      frameSize =
+        ((buffer[offset + 4] & 0x7f) << 21) |
+        ((buffer[offset + 5] & 0x7f) << 14) |
+        ((buffer[offset + 6] & 0x7f) << 7) |
+        (buffer[offset + 7] & 0x7f);
+    } else {
+      frameSize =
+        (buffer[offset + 4] << 24) |
+        (buffer[offset + 5] << 16) |
+        (buffer[offset + 6] << 8) |
+        buffer[offset + 7];
+      frameSize >>>= 0;
+    }
+
+    if (frameId === 'APIC' || frameId === 'PIC') return true;
+    if (!frameSize) return false;
+    offset += headerLength + frameSize;
+  }
+  return false;
+}
+
+function fingerprintStorageKey(folderUri) {
+  return `${SCAN_FINGERPRINTS_KEY}:${encodeURIComponent(folderUri)}`;
 }
 
 function decodeFilename(uri) {
-  const raw = String(uri || '').split('%2F').pop() || 'Unknown Title';
+  const raw = String(uri || '').split(/(?:%2f|\/)/i).pop() || 'Unknown Title';
   try {
     return decodeURIComponent(raw).replace(/\.(mp3|wav|Y2meta|.app)$/i, '');
   } catch {
@@ -111,9 +287,22 @@ function decodeFilename(uri) {
 // Main class for managing song library: scanning folders, extracting metadata, and caching.
 export default class SongManager {
   // --- Constructor ---
-  constructor(dbManager) {
+  constructor(dbManager, options = {}) {
     // Database manager for persisting song metadata.
     this.db = dbManager;
+    this.scanConcurrency = boundedConcurrency(
+      options.scanConcurrency,
+      DEFAULT_SCAN_CONCURRENCY
+    );
+    this.artworkConcurrency = boundedConcurrency(
+      options.artworkConcurrency,
+      DEFAULT_ARTWORK_CONCURRENCY,
+      2
+    );
+    this.fileOperationTimeoutMs = boundedTimeout(
+      options.fileOperationTimeoutMs,
+      FILE_OPERATION_TIMEOUT_MS
+    );
     // Array of all songs discovered in the current folder scan.
     this.allSongs = [];
     // Callback function invoked when the song list updates (for UI refresh).
@@ -122,6 +311,7 @@ export default class SongManager {
     this._metadataCache = new Map();
     // In-flight single-flight deduplication map for concurrent metadata requests.
     this._inFlightTags = new Map();
+    this._inFlightArtwork = new Map();
     // Flag indicating whether a scan is currently in progress.
     this._isScanning = false;
     // Token to invalidate stale scans if a new scan starts.
@@ -130,42 +320,177 @@ export default class SongManager {
     this._lastUiUpdateAt = 0;
     // Callback for song change events.
     this._onSongChange = null;
+    this.lastScanStats = null;
+  }
+
+  setScanConcurrency(scanConcurrency, artworkConcurrency = this.artworkConcurrency) {
+    this.scanConcurrency = boundedConcurrency(
+      scanConcurrency,
+      this.scanConcurrency
+    );
+    this.artworkConcurrency = boundedConcurrency(
+      artworkConcurrency,
+      this.artworkConcurrency,
+      2
+    );
+  }
+
+  hasIncompleteMetadata(song) {
+    return !hasReusableMetadata(song);
+  }
+
+  async _loadFingerprints(folderUri, metrics) {
+    const startedAt = now();
+    try {
+      const raw = await AsyncStorage.getItem(fingerprintStorageKey(folderUri));
+      if (!raw) return {};
+      const stored = JSON.parse(raw);
+      return stored?.folderUri === folderUri && stored.files && typeof stored.files === 'object'
+        ? stored.files
+        : {};
+    } catch (error) {
+      console.warn('Music scan fingerprint load failed:', error);
+      metrics.fingerprintStorageFailures += 1;
+      return {};
+    } finally {
+      metrics.fingerprintStorageMs += now() - startedAt;
+    }
+  }
+
+  async _saveFingerprints(folderUri, files, metrics) {
+    const startedAt = now();
+    try {
+      await AsyncStorage.setItem(
+        fingerprintStorageKey(folderUri),
+        JSON.stringify({ folderUri, files })
+      );
+      metrics.fingerprintsStored = Object.keys(files).length;
+    } catch (error) {
+      console.warn('Music scan fingerprint save failed:', error);
+      metrics.fingerprintStorageFailures += 1;
+    } finally {
+      metrics.fingerprintStorageMs += now() - startedAt;
+    }
+  }
+
+  _finishScanMetrics(metrics, phase = 'complete') {
+    const { startedAt, ...stats } = metrics;
+    stats.totalScanMs = now() - startedAt;
+    stats.phase = phase;
+    stats.timingScope = 'Cumulative worker-stage durations; parallel stages can overlap.';
+    this.lastScanStats = { ...stats };
+    console.info('[MusicScan] performance', this.lastScanStats);
   }
 
   // --- Folder Scanning ---
-  // Fast initial scan: reads directory structure, filters audio files, and starts background metadata extraction.
+  // Displays cached records immediately, then checks file fingerprints and processes changed files.
   async scanFolder(folderUri, onUpdate) {
+    const metrics = {
+      startedAt: now(),
+      folderDiscoveryMs: 0,
+      libraryLookupMs: 0,
+      fingerprintStorageMs: 0,
+      fileInfoMs: 0,
+      metadataReadMs: 0,
+      metadataConversionMs: 0,
+      metadataProcessingMs: 0,
+      metadataParseMs: 0,
+      artworkMs: 0,
+      databaseWriteMs: 0,
+      basicMetadataScanMs: 0,
+      totalScanMs: 0,
+      discoveredFiles: 0,
+      processedFiles: 0,
+      skippedFiles: 0,
+      failedFiles: 0,
+      fileInfoFailures: 0,
+      readFailures: 0,
+      metadataConversionFailures: 0,
+      parseFailures: 0,
+      artworkFailures: 0,
+      databaseWriteFailures: 0,
+      artworkDatabaseWriteFailures: 0,
+      fingerprintStorageFailures: 0,
+      fileReadOperations: 0,
+      databaseWriteBatches: 0,
+      bytesRead: 0,
+      artworkFilesProcessed: 0,
+      fingerprintsStored: 0,
+      fileFilterMs: 0,
+    };
+
     try {
       // Check if StorageAccessFramework is available.
       if (!SAF?.readDirectoryAsync) {
         throw new Error('StorageAccessFramework is not available in this runtime');
       }
-      // Clear old cached metadata to start fresh.
-      this._metadataCache.clear();
       // Mark scanning as in progress.
       this._isScanning = true;
       // Increment scan token to invalidate any stale background jobs.
       const scanToken = ++this._scanToken;
       // Save the folder URI for auto-load on next app launch.
       await AsyncStorage.setItem(LAST_FOLDER_KEY, folderUri);
-      // Read all files and folders in the selected directory.
-      const files = await SAF.readDirectoryAsync(folderUri);
-      // Filter to only MP3 and WAV audio files.
-      const audioFiles = files.filter(
-        f => f.toLowerCase().endsWith('.mp3') || f.toLowerCase().endsWith('.wav')
-      );
-      // If no audio files found, throw an error.
-      if (!audioFiles.length) throw new Error('No audio files');
 
-      // Create Song instances from audio file URIs with placeholder metadata.
+      const [files, cachedRecords, previousFingerprints] = await Promise.all([
+        (async () => {
+          const startedAt = now();
+          try {
+            return await SAF.readDirectoryAsync(folderUri);
+          } finally {
+            metrics.folderDiscoveryMs += now() - startedAt;
+          }
+        })(),
+        (async () => {
+          const startedAt = now();
+          try {
+            return await this.db.getAllSongs();
+          } finally {
+            metrics.libraryLookupMs += now() - startedAt;
+          }
+        })(),
+        this._loadFingerprints(folderUri, metrics),
+      ]);
+
+      // Filter to only MP3 and WAV audio files.
+      const filterStartedAt = now();
+      const audioFiles = files.filter(
+        f => typeof f === 'string' &&
+          (f.toLowerCase().endsWith('.mp3') || f.toLowerCase().endsWith('.wav'))
+      );
+      metrics.fileFilterMs += now() - filterStartedAt;
+      metrics.discoveredFiles = audioFiles.length;
+
+      const existingByUri = new Map();
+      for (const record of cachedRecords || []) {
+        const uri = String(record?.uri || record?.id || '');
+        if (uri) existingByUri.set(uri, record);
+      }
+
+      this._metadataCache.clear();
       const songs = audioFiles.map(uri => {
         const name = decodeFilename(uri);
-        return new Song({
-          id: uri,
-          title: name,
-          artist: 'Loading...',
-          uri
-        });
+        const existing = existingByUri.get(uri);
+        const song = new Song(existing
+          ? {
+              ...existing,
+              id: existing.id || uri,
+              uri,
+            }
+          : {
+              id: uri,
+              title: name,
+              artist: 'Loading...',
+              uri,
+            });
+        if (existing && hasReusableMetadata(existing)) {
+          this._metadataCache.set(song.id, {
+            title: song.title,
+            artist: song.artist,
+            album: song.album,
+            cover: song.cover,
+          });
+        }
+        return song;
       });
       // Store all songs in the instance.
       this.allSongs = songs;
@@ -176,14 +501,29 @@ export default class SongManager {
       // Notify UI with the initial song list (songs will have "Loading..." as artist initially).
       this._onUpdate?.([...this.allSongs]);
 
-      // Start background metadata extraction in parallel workers.
-      this.processMetadatosEnLotes(songs, scanToken);
+      if (!songs.length) {
+        this._isScanning = false;
+        this._finishScanMetrics(metrics, 'complete');
+        return songs;
+      }
+
+      // Keep the initial list responsive, but don't finish scanning until basic
+      // metadata and its SQLite batches have been persisted.
+      this._scanPromise = this.processMetadatosEnLotes(songs, scanToken, {
+        folderUri,
+        existingByUri,
+        previousFingerprints,
+        metrics,
+      });
+      await this._scanPromise;
 
       return songs;
     } catch (e) {
-      // Log errors and return empty list if scan fails.
       console.error('scanFolder error:', e);
-      return [];
+      this._isScanning = false;
+      metrics.failedFiles += 1;
+      this._finishScanMetrics(metrics, 'failed');
+      throw e;
     }
   }
 
@@ -213,88 +553,187 @@ export default class SongManager {
   }
 
   // --- Bounded Metadata Extraction from Files ---
-  // Reads a strictly bounded byte range as a Buffer. Never falls back to reading the entire file.
-  async readByteRange(uri, position, size) {
+  async readByteRange(uri, position, size, metrics) {
     if (!uri || position < 0 || !size || size <= 0 || size > MAX_ID3V2_BYTES) {
       return null;
     }
-    try {
-      const base64 = await FS.readAsStringAsync(uri, {
-        encoding: FS.EncodingType.Base64,
-        length: size,
-        position
-      });
-      if (!base64) return null;
-      return Buffer.from(base64, 'base64');
-    } catch {
-      return null;
-    }
-  }
+    const chunks = [];
+    let bytesCollected = 0;
+    let attempts = 0;
 
-  // Parses tags from a Buffer using jsmediatags and writes embedded artwork to file cache.
-  async parseBufferTags(buffer, fileName, cacheKey) {
-    if (!buffer || buffer.length === 0) return null;
-    try {
-      const parsed = await new Promise(resolve => {
-        jsmediatags.read(buffer, {
-          onSuccess: tag => resolve(tag?.tags || null),
-          onError: () => resolve(null)
-        });
-      });
-      if (!parsed) return null;
-
-      let cover = null;
-      if (parsed.picture) {
-        cover = await cacheArtworkFromPicture(cacheKey, parsed.picture);
+    while (bytesCollected < size && attempts < 8) {
+      const readStartedAt = now();
+      const requested = size - bytesCollected;
+      let base64;
+      if (metrics) metrics.fileReadOperations += 1;
+      try {
+        base64 = await withTimeout(
+          FS.readAsStringAsync(uri, {
+            encoding: FS.EncodingType.Base64,
+            length: requested,
+            position: position + bytesCollected,
+          }),
+          this.fileOperationTimeoutMs,
+          'SAF range read'
+        );
+      } catch (error) {
+        if (metrics) metrics.readFailures += 1;
+        if (metrics) metrics.bytesRead += bytesCollected;
+        return bytesCollected
+          ? Buffer.concat(chunks, bytesCollected)
+          : null;
+      } finally {
+        if (metrics) metrics.metadataReadMs += now() - readStartedAt;
       }
 
-      return {
-        title: parsed.title || fileName,
-        artist: parsed.artist || 'Unknown Artist',
-        album: parsed.album || 'Unknown Album',
-        cover
-      };
-    } catch {
+      if (!base64) break;
+      const conversionStartedAt = now();
+      let chunk;
+      try {
+        chunk = Buffer.from(base64, 'base64');
+      } catch (error) {
+        if (metrics) metrics.metadataConversionFailures += 1;
+        if (metrics) metrics.bytesRead += bytesCollected;
+        return bytesCollected
+          ? Buffer.concat(chunks, bytesCollected)
+          : null;
+      } finally {
+        if (metrics) metrics.metadataConversionMs += now() - conversionStartedAt;
+      }
+      if (!chunk.length) break;
+      chunks.push(chunk);
+      bytesCollected += chunk.length;
+      attempts += 1;
+      if (chunk.length < requested) continue;
+    }
+
+    if (!bytesCollected) {
+      if (metrics) metrics.readFailures += 1;
       return null;
+    }
+    if (metrics) metrics.bytesRead += bytesCollected;
+    return chunks.length === 1
+      ? chunks[0]
+      : Buffer.concat(chunks, bytesCollected);
+  }
+
+  // Selective parsing skips decoding excluded frames such as ID3v2 APIC.
+  async parseBufferTags(buffer, tagsToRead = BASIC_TAGS, metrics) {
+    if (!buffer || buffer.length === 0) return null;
+    const startedAt = now();
+    try {
+      const parsed = await withTimeout(
+        new Promise((resolve, reject) => {
+          new jsmediatags.Reader(buffer)
+            .setTagsToRead(tagsToRead)
+            .read({
+              onSuccess: tag => resolve(tag?.tags || null),
+              onError: reject,
+            });
+        }),
+        this.fileOperationTimeoutMs,
+        'jsmediatags parse'
+      );
+      return {
+        title: parsed?.title || null,
+        artist: parsed?.artist || null,
+        album: parsed?.album || null,
+        hasTitle: !!parsed?.title,
+        hasArtist: !!parsed?.artist,
+        hasAlbum: !!parsed?.album,
+        picture: tagsToRead.includes('picture') ? parsed?.picture || null : null,
+      };
+    } catch (error) {
+      if (metrics) metrics.parseFailures += 1;
+      return null;
+    } finally {
+      if (metrics) metrics.metadataParseMs += now() - startedAt;
     }
   }
 
-  // Reads metadata (title, artist, album, cover) from a bounded chunk of a file.
-  async readChunk(uri, fileName, position, size, cacheKey = uri) {
-    const buffer = await this.readByteRange(uri, position, size);
+  async readChunk(uri, fileName, position, size, cacheKey = uri, metrics) {
+    const buffer = await this.readByteRange(uri, position, size, metrics);
     if (!buffer) return null;
-    return this.parseBufferTags(buffer, fileName, cacheKey);
+    const parsed = await this.parseBufferTags(
+      buffer,
+      [...BASIC_TAGS, 'picture'],
+      metrics
+    );
+    if (!parsed) return null;
+    const cover = parsed.picture
+      ? await cacheArtworkFromPicture(
+          cacheKey,
+          parsed.picture,
+          false,
+          this.fileOperationTimeoutMs,
+          metrics
+        )
+      : null;
+    return {
+      title: parsed.title || fileName,
+      artist: parsed.artist || 'Unknown Artist',
+      album: parsed.album || 'Unknown Album',
+      cover,
+    };
   }
 
-  // Reads ID3v2 / header metadata, extending up to MAX_ID3V2_BYTES only if an ID3v2 header declares a larger tag.
-  async readHeaderTags(uri, fileName, cacheKey) {
-    const initialBuf = await this.readByteRange(uri, 0, START_CHUNK);
-    if (!initialBuf || initialBuf.length === 0) return null;
+  // Reads a small prefix and extends only when the ID3v2 header requires it.
+  async readHeaderBuffer(uri, metrics) {
+    const initialBuf = await this.readByteRange(uri, 0, START_CHUNK, metrics);
+    if (!initialBuf || initialBuf.length === 0) {
+      return { buffer: null, isId3v2: false, limited: false };
+    }
 
     let tagBuffer = initialBuf;
     const id3v2Size = getId3v2TotalSize(initialBuf);
-    if (id3v2Size > initialBuf.length && id3v2Size <= MAX_ID3V2_BYTES) {
+    if (id3v2Size > MAX_ID3V2_BYTES) {
+      return { buffer: null, isId3v2: true, limited: true };
+    }
+    if (id3v2Size > initialBuf.length) {
       const remaining = await this.readByteRange(
         uri,
         initialBuf.length,
-        id3v2Size - initialBuf.length
+        id3v2Size - initialBuf.length,
+        metrics
       );
-      if (remaining && remaining.length > 0) {
-        tagBuffer = Buffer.concat([initialBuf, remaining]);
+      if (!remaining || remaining.length !== id3v2Size - initialBuf.length) {
+        return { buffer: null, isId3v2: true, limited: false };
       }
+      tagBuffer = Buffer.concat([initialBuf, remaining]);
     }
 
-    return this.parseBufferTags(tagBuffer, fileName, cacheKey);
+    return {
+      buffer: tagBuffer,
+      isId3v2: id3v2Size > 0,
+      limited: false,
+    };
   }
 
-  // Reads ID3v1 metadata from the last 128 bytes of a file.
-  async readFromEnd(uri, fileName) {
+  async readHeaderTags(uri, tagsToRead = BASIC_TAGS, metrics) {
+    const header = await this.readHeaderBuffer(uri, metrics);
+    if (!header.buffer) return null;
+    const parsed = await this.parseBufferTags(header.buffer, tagsToRead, metrics);
+    return {
+      ...(parsed || {}),
+      hasArtwork:
+        header.isId3v2 && hasId3v2PictureFrame(header.buffer),
+      artworkKnown: true,
+    };
+  }
+
+  async readFromEnd(uri, metrics, fileInfo) {
+    const shouldMeasureInfo = !fileInfo;
+    const infoStartedAt = now();
     try {
-      const info = await FS.getInfoAsync(uri);
+      const info = fileInfo || await withTimeout(
+          FS.getInfoAsync(uri),
+          this.fileOperationTimeoutMs,
+          'SAF file info lookup'
+        );
       if (!info?.exists || !info?.size || info.size < ID3V1_BYTES) return null;
 
       const pos = info.size - ID3V1_BYTES;
-      const tailBuf = await this.readByteRange(uri, pos, ID3V1_BYTES);
+      const tailBuf = await this.readByteRange(uri, pos, ID3V1_BYTES, metrics);
       if (!tailBuf || tailBuf.length < ID3V1_BYTES) return null;
 
       // ID3v1 always begins with ASCII "TAG".
@@ -302,153 +741,506 @@ export default class SongManager {
         return null;
       }
 
-      return this.parseBufferTags(tailBuf, fileName, uri);
-    } catch {
+      return this.parseBufferTags(tailBuf, BASIC_TAGS, metrics);
+    } catch (error) {
+      if (metrics) metrics.fileInfoFailures += 1;
       return null;
+    } finally {
+      if (metrics && shouldMeasureInfo) metrics.fileInfoMs += now() - infoStartedAt;
     }
   }
 
-  // --- Smart Metadata Reading ---
-  // Intelligent tag reading: tries header chunk first, falls back to 128-byte ID3v1 tail if artist is missing.
-  async getTags(uri, fileName, songId = uri) {
-    const cacheKey = songId || uri || fileName;
-    // Step 1: Try reading from the start (covers ID3v2 with artwork, MP4, FLAC).
-    const startMeta = await this.readHeaderTags(uri, fileName, cacheKey);
-    if (startMeta && !this.isMetaIncomplete(startMeta)) return startMeta;
+  async getTags(uri, fileName, songId = uri, metrics, fileInfo) {
+    const startMeta = await this.readHeaderTags(uri, BASIC_TAGS, metrics);
+    const endMeta = this.isMetaIncomplete(startMeta)
+      ? await this.readFromEnd(uri, metrics, fileInfo)
+      : null;
 
-    // Step 2: Try reading the 128-byte ID3v1 tail as fallback for text tags.
-    const endMeta = await this.readFromEnd(uri, fileName);
-    if (endMeta && !this.isMetaIncomplete(endMeta)) {
-      return {
-        title: startMeta?.title || endMeta.title || fileName,
-        artist: endMeta.artist || 'Unknown Artist',
-        album: startMeta?.album || endMeta.album || 'Unknown Album',
-        cover: startMeta?.cover || null
-      };
-    }
-
-    // Step 3: Merge the best data from both attempts, preferring start chunk.
     return {
       title: startMeta?.title || endMeta?.title || fileName,
       artist: startMeta?.artist || endMeta?.artist || 'Unknown Artist',
       album: startMeta?.album || endMeta?.album || 'Unknown Album',
-      cover: startMeta?.cover || null
+      hasTitle: !!(startMeta?.title || endMeta?.title),
+      hasArtist: !!(startMeta?.artist || endMeta?.artist),
+      hasAlbum: !!(startMeta?.album || endMeta?.album),
+      hasArtwork: !!startMeta?.hasArtwork,
+      artworkKnown: !!startMeta?.artworkKnown,
     };
   }
 
-  // Single-flight deduplication so background workers and on-demand scroll never parse the same file concurrently.
-  _extractTagsDeduplicated(songId, uri, title) {
+  async getArtwork(uri, songId, metrics, overwrite = false) {
+    const startedAt = now();
+    try {
+      const header = await this.readHeaderBuffer(uri, metrics);
+      if (!header.buffer) {
+        return { cover: null, successful: header.limited };
+      }
+      if (!header.isId3v2) {
+        return { cover: null, successful: true };
+      }
+      const parsed = await this.parseBufferTags(
+        header.buffer,
+        ARTWORK_TAGS,
+        metrics
+      );
+      if (!parsed) return { cover: null, successful: false };
+      const cover = parsed.picture
+        ? await cacheArtworkFromPicture(
+            songId || uri,
+            parsed.picture,
+            overwrite,
+            this.fileOperationTimeoutMs,
+            metrics
+          )
+        : null;
+      return {
+        cover,
+        successful: !parsed.picture || !!cover,
+      };
+    } catch (error) {
+      return { cover: null, successful: false };
+    } finally {
+      if (metrics) metrics.artworkMs += now() - startedAt;
+    }
+  }
+
+  _extractTagsDeduplicated(songId, uri, title, metrics, fileInfo) {
     const key = String(songId || uri);
     if (this._inFlightTags.has(key)) {
       return this._inFlightTags.get(key);
     }
 
-    const task = this.getTags(uri, title, songId).finally(() => {
+    const task = this.getTags(uri, title, songId, metrics, fileInfo).finally(() => {
       this._inFlightTags.delete(key);
     });
     this._inFlightTags.set(key, task);
     return task;
   }
 
-  async _persistBatch(batch) {
-    if (!batch?.length || !this.db) return;
-    if (typeof this.db.saveSongsBatch === 'function') {
-      await this.db.saveSongsBatch(batch);
-      return;
+  _extractArtworkDeduplicated(
+    songId,
+    uri,
+    metrics,
+    overwrite = false,
+    cacheAlreadyChecked = false
+  ) {
+    const key = String(songId || uri);
+    if (this._inFlightArtwork.has(key)) {
+      return this._inFlightArtwork.get(key);
     }
-    for (const item of batch) {
-      await this.db.saveSong(item);
+    const task = (async () => {
+      if (!overwrite && !cacheAlreadyChecked) {
+        const cachedCover = await this._resolveCachedArtwork(songId, null, metrics);
+        if (cachedCover) return { cover: cachedCover, successful: true };
+      }
+      return this.getArtwork(uri, songId, metrics, overwrite);
+    })().finally(() => {
+      this._inFlightArtwork.delete(key);
+    });
+    this._inFlightArtwork.set(key, task);
+    return task;
+  }
+
+  async _persistBatch(batch, metrics, failureMetric = 'databaseWriteFailures') {
+    if (!batch?.length) return true;
+    if (!this.db) throw new Error('Database manager is unavailable');
+    const startedAt = now();
+    try {
+      if (typeof this.db.saveSongsBatch === 'function') {
+        const saved = await this.db.saveSongsBatch(batch);
+        if (saved !== true) {
+          throw new Error('Database batch did not confirm persistent storage');
+        }
+        return true;
+      }
+
+      for (const item of batch) {
+        const saved = await this.db.saveSong(item);
+        if (saved !== true) {
+          throw new Error('Database save did not confirm persistent storage');
+        }
+      }
+      return true;
+    } catch (error) {
+      if (metrics) metrics[failureMetric] += 1;
+      throw error;
+    } finally {
+      if (metrics) {
+        metrics.databaseWriteMs += now() - startedAt;
+        metrics.databaseWriteBatches += 1;
+      }
+    }
+  }
+
+  async _resolveCachedArtwork(songId, cover, metrics) {
+    const startedAt = now();
+    try {
+      if (typeof cover === 'string' && cover.startsWith('data:image/')) {
+        return cover;
+      }
+      if (cover && !cover.startsWith('file://')) {
+        return cover;
+      }
+
+      const candidates = cover ? [cover] : [];
+      const cacheDir = getCacheDirectory();
+      if (cacheDir) {
+        candidates.push(
+          `${cacheDir}cover_${hashString(songId || 'artwork')}.jpg`,
+          `${cacheDir}cover_${hashString(songId || 'artwork')}.png`
+        );
+      }
+      for (const candidate of new Set(candidates)) {
+        const info = await withTimeout(
+          FS.getInfoAsync(candidate),
+          this.fileOperationTimeoutMs,
+          'Artwork cache validation'
+        );
+        if (info?.exists) return candidate;
+      }
+      return null;
+    } catch (error) {
+      console.warn('Artwork cache validation failed:', error);
+      return null;
+    } finally {
+      if (metrics) metrics.artworkMs += now() - startedAt;
     }
   }
 
   // --- Concurrent Metadata Processing ---
-  // Processes metadata for all songs using multiple workers; updates UI progressively and batches DB writes.
-  async processMetadatosEnLotes(songs, scanToken = this._scanToken) {
-    // Shared index for work distribution among workers.
+  // Processes changed metadata first, then handles artwork with a separate worker pool.
+  async processMetadatosEnLotes(songs, scanToken = this._scanToken, context = {}) {
+    const {
+      folderUri,
+      existingByUri = new Map(),
+      previousFingerprints = {},
+      metrics,
+    } = context;
     let index = 0;
-    // Capture scan token to invalidate stale jobs if a new scan starts.
     const token = scanToken;
-    // Pending records waiting to be flushed in a single SQLite transaction.
     const pendingDbBatch = [];
+    const artworkJobs = [];
+    const fingerprints = {};
+    let basicPersistenceError = null;
 
-    const flushBatch = async (force = false) => {
-      if (!force && pendingDbBatch.length < DB_BATCH_SIZE) return;
-      if (!pendingDbBatch.length) return;
-      const chunk = pendingDbBatch.splice(0, force ? pendingDbBatch.length : DB_BATCH_SIZE);
-      await this._persistBatch(chunk).catch(() => {});
+    const flushDbBatch = async (force = false) => {
+      while (pendingDbBatch.length >= DB_BATCH_SIZE || (force && pendingDbBatch.length)) {
+        if (basicPersistenceError) throw basicPersistenceError;
+        const chunk = pendingDbBatch.splice(0, DB_BATCH_SIZE);
+        try {
+          await this._persistBatch(chunk, metrics);
+        } catch (error) {
+          basicPersistenceError = error;
+          throw error;
+        }
+      }
     };
 
-    // Worker function: processes songs concurrently.
     const worker = async () => {
-      // Keep processing songs until the queue is empty.
-      while (index < songs.length) {
-        // Atomic increment-and-get to avoid duplicate processing.
-        const i = index++;
-        const song = songs[i];
+      while (index < songs.length && !basicPersistenceError) {
+        const song = songs[index++];
+        if (token !== this._scanToken || basicPersistenceError) return;
 
-        // If a new scan has started, stop this worker to avoid stale processing.
-        if (token !== this._scanToken) return;
-
-        // Reuse cached metadata if loadCoverOnDemand already extracted it ahead of this worker.
-        let meta = this._metadataCache.get(song.id);
-        if (!meta || meta.artist === 'Loading...') {
-          meta = await this._extractTagsDeduplicated(song.id, song.uri, song.title);
+        const uri = String(song.uri || song.id);
+        const existing = existingByUri.get(uri);
+        const previousFingerprint = previousFingerprints[uri];
+        const infoStartedAt = now();
+        let currentFingerprint = null;
+        let fileInfo = null;
+        try {
+          fileInfo = await withTimeout(
+            FS.getInfoAsync(uri),
+            this.fileOperationTimeoutMs,
+            'SAF file info lookup'
+          );
+          currentFingerprint = createFingerprint(fileInfo);
+        } catch (error) {
+          metrics.fileInfoFailures += 1;
+        } finally {
+          metrics.fileInfoMs += now() - infoStartedAt;
         }
 
-        // Check again if the scan is still valid.
-        if (token !== this._scanToken) return;
-
-        // Merge extracted metadata with fallbacks to original song data.
-        const merged = {
-          title: meta?.title || song.title,
-          artist: meta?.artist || song.artist || 'Unknown Artist',
-          album: meta?.album || song.album || 'Unknown Album',
-          cover: meta?.cover || (song.cover && !song.cover.startsWith('data:image/') ? song.cover : null)
+        if (token !== this._scanToken || basicPersistenceError) return;
+        const fingerprintComparison = compareFingerprints(
+          previousFingerprint,
+          currentFingerprint
+        );
+        const unchanged = !!existing &&
+          hasReusableMetadata(existing) &&
+          fingerprintComparison !== false;
+        const fingerprint = {
+          ...(currentFingerprint || {
+            size: previousFingerprint?.size ?? null,
+            modificationTime: previousFingerprint?.modificationTime ?? null,
+          }),
+          artworkChecked:
+            fingerprintComparison === false
+              ? false
+              : previousFingerprint?.artworkChecked === true,
         };
+        fingerprints[uri] = fingerprint;
 
-        // Update the Song object with extracted metadata.
-        song.setTitle(merged.title);
-        song.setArtist(merged.artist);
-        song.setAlbum(merged.album);
-        song.setCover(merged.cover);
+        try {
+          if (unchanged) {
+            metrics.skippedFiles += 1;
+            const cachedArtwork = fingerprint.artworkChecked && !existing.cover
+              ? null
+              : await this._resolveCachedArtwork(song.id, existing.cover, metrics);
+            if (cachedArtwork && cachedArtwork !== song.cover) {
+              song.setCover(cachedArtwork);
+              pendingDbBatch.push({
+                ...existing,
+                id: song.id,
+                uri,
+                cover: cachedArtwork,
+              });
+            }
+            if (
+              !cachedArtwork &&
+              (
+                !fingerprint.artworkChecked ||
+                existing.cover?.startsWith('file://')
+              )
+            ) {
+              artworkJobs.push({ song, fingerprint, overwrite: false });
+            } else if (cachedArtwork) {
+              fingerprint.artworkChecked = true;
+            }
+            this._metadataCache.set(song.id, {
+              title: song.title,
+              artist: song.artist,
+              album: song.album,
+              cover: cachedArtwork || song.cover || null,
+            });
+            await flushDbBatch(false);
+            continue;
+          }
 
-        // Update Track Player notification if this song is currently playing.
-        Song.updateTrackMetadata(song).catch(() => {});
+          metrics.processedFiles += 1;
+          const meta = await this._extractTagsDeduplicated(
+            song.id,
+            uri,
+            song.title,
+            metrics,
+            fileInfo
+          );
+          if (token !== this._scanToken || basicPersistenceError) return;
 
-        // Cache metadata in memory for fast subsequent lookups.
-        this._metadataCache.set(song.id, merged);
+          if (!meta?.hasTitle && !meta?.hasArtist && !meta?.hasAlbum) {
+            metrics.failedFiles += 1;
+          }
+          const processingStartedAt = now();
+          const extractedTitle = meta?.hasTitle &&
+            isUsefulMetadata(meta.title, ['unknown title', 'unkwown title', 'loading...'])
+              ? meta.title
+              : null;
+          const existingTitle = hasReusableTitle(existing?.title, uri)
+            ? existing.title
+            : null;
+          const title = extractedTitle || existingTitle || meta?.title || decodeFilename(uri);
+          const artist = meta?.hasArtist &&
+            isUsefulMetadata(meta.artist, ['unknown artist', 'loading...'])
+              ? meta.artist
+              : isUsefulMetadata(existing?.artist, ['unknown artist', 'loading...'])
+                ? existing.artist
+                : meta?.artist || 'Unknown Artist';
+          const album = meta?.hasAlbum &&
+            isUsefulMetadata(meta.album, ['unknown album', 'loading...'])
+              ? meta.album
+              : isUsefulMetadata(existing?.album, ['unknown album', 'loading...'])
+                ? existing.album
+                : meta?.album || 'Unknown Album';
+          const duration = Number(existing?.duration) > 0
+            ? Number(existing.duration)
+            : Number(song.duration) > 0
+              ? Number(song.duration)
+              : 0;
+          const cover = existing?.cover || song.cover || null;
+          metrics.metadataProcessingMs += now() - processingStartedAt;
 
-        // Queue payload for batched SQLite transaction.
-        pendingDbBatch.push({
-          id: song.id,
-          title: merged.title,
-          artist: merged.artist,
-          album: merged.album,
-          uri: song.uri,
-          duration: song.duration,
-          cover: merged.cover
-        });
+          song.setTitle(title);
+          song.setArtist(artist);
+          song.setAlbum(album);
+          song.setDuration(duration);
+          song.setCover(cover);
+          this._metadataCache.set(song.id, { title, artist, album, cover });
 
-        await flushBatch(false);
-        // Update UI with progress.
-        this._notifyUpdate();
+          pendingDbBatch.push({
+            id: song.id,
+            title,
+            artist,
+            album,
+            uri,
+            duration,
+            cover,
+          });
+
+          const fileChanged = fingerprintComparison === false;
+          const cachedArtwork = fileChanged
+            ? null
+            : await this._resolveCachedArtwork(song.id, cover, metrics);
+          if (cachedArtwork) {
+            song.setCover(cachedArtwork);
+            fingerprint.artworkChecked = true;
+            if (cachedArtwork !== cover) {
+              pendingDbBatch.push({
+                id: song.id,
+                title,
+                artist,
+                album,
+                uri,
+                duration,
+                cover: cachedArtwork,
+              });
+            }
+          } else if (meta?.hasArtwork || !meta?.artworkKnown) {
+            artworkJobs.push({ song, fingerprint, overwrite: fileChanged });
+          } else {
+            fingerprint.artworkChecked = true;
+          }
+
+          await flushDbBatch(false);
+          Song.updateTrackMetadata(song).catch(error => {
+            console.error('Music scan track metadata update failed:', error);
+          });
+          this._notifyUpdate();
+        } catch (error) {
+          if (basicPersistenceError) return;
+          metrics.failedFiles += 1;
+          console.warn(`Music scan failed for ${decodeFilename(uri)}:`, error);
+        }
       }
     };
 
     try {
-      // Start CONCURRENCY number of workers processing in parallel.
       await Promise.all(
-        Array.from({ length: CONCURRENCY }, worker)
+        Array.from(
+          { length: Math.min(this.scanConcurrency, songs.length) },
+          worker
+        )
       );
-    } finally {
-      await flushBatch(true);
-      // Clean up after all workers complete (even if scan was cancelled).
+      if (basicPersistenceError) throw basicPersistenceError;
+      await flushDbBatch(true);
+      if (token !== this._scanToken) return;
+
+      metrics.basicMetadataScanMs = now() - metrics.startedAt;
+      this._isScanning = false;
+      this._notifyUpdate(true);
+      console.info('[MusicScan] basic metadata ready', {
+        elapsedMs: metrics.basicMetadataScanMs,
+        discoveredFiles: metrics.discoveredFiles,
+        processedFiles: metrics.processedFiles,
+        skippedFiles: metrics.skippedFiles,
+        failedFiles: metrics.failedFiles,
+        bytesRead: metrics.bytesRead,
+      });
+      this._finishScanMetrics(metrics, 'basic-metadata');
+      this._artworkPromise = this._processArtworkJobs(
+        artworkJobs,
+        fingerprints,
+        folderUri,
+        token,
+        metrics
+      );
+    } catch (error) {
       if (token === this._scanToken) {
-        // Mark scan as complete.
         this._isScanning = false;
-        // Force final UI update.
         this._notifyUpdate(true);
       }
+      throw error;
+    }
+  }
+
+  async _processArtworkJobs(artworkJobs, fingerprints, folderUri, token, metrics) {
+    let artworkIndex = 0;
+    let artworkPersistenceError = null;
+    const pendingArtworkDbBatch = [];
+    const flushArtworkBatch = async (force = false) => {
+      while (
+        pendingArtworkDbBatch.length >= DB_BATCH_SIZE ||
+        (force && pendingArtworkDbBatch.length)
+      ) {
+        if (artworkPersistenceError) throw artworkPersistenceError;
+        const chunk = pendingArtworkDbBatch.splice(0, DB_BATCH_SIZE);
+        try {
+          await this._persistBatch(
+            chunk,
+            metrics,
+            'artworkDatabaseWriteFailures'
+          );
+        } catch (error) {
+          artworkPersistenceError = error;
+          throw error;
+        }
+      }
+    };
+
+    const artworkWorker = async () => {
+      while (artworkIndex < artworkJobs.length && !artworkPersistenceError) {
+        const job = artworkJobs[artworkIndex++];
+        if (token !== this._scanToken || artworkPersistenceError) return;
+        let result;
+        try {
+          result = await this._extractArtworkDeduplicated(
+            job.song.id,
+            job.song.uri,
+            metrics,
+            job.overwrite,
+            true
+          );
+          if (token !== this._scanToken) return;
+          metrics.artworkFilesProcessed += 1;
+          if (!result.successful) metrics.artworkFailures += 1;
+          job.fingerprint.artworkChecked = result.successful;
+        } catch (error) {
+          metrics.artworkFailures += 1;
+          console.warn(`Music artwork extraction failed for ${job.song.title}:`, error);
+          continue;
+        }
+
+        if (result.cover) {
+          job.song.setCover(result.cover);
+          const metadata = this._metadataCache.get(job.song.id);
+          if (metadata) metadata.cover = result.cover;
+          pendingArtworkDbBatch.push({
+            id: job.song.id,
+            title: job.song.title,
+            artist: job.song.artist,
+            album: job.song.album,
+            uri: job.song.uri,
+            duration: job.song.duration,
+            cover: result.cover,
+          });
+          Song.updateTrackMetadata(job.song).catch(error => {
+            console.error('Music scan artwork track update failed:', error);
+          });
+          this._notifyUpdate();
+        }
+        try {
+          await flushArtworkBatch(false);
+        } catch (error) {
+          if (!artworkPersistenceError) artworkPersistenceError = error;
+          return;
+        }
+      }
+    };
+
+    try {
+      await Promise.all(
+        Array.from(
+          { length: Math.min(this.artworkConcurrency, artworkJobs.length) },
+          artworkWorker
+        )
+      );
+      if (artworkPersistenceError) throw artworkPersistenceError;
+      await flushArtworkBatch(true);
+      if (token === this._scanToken) {
+        await this._saveFingerprints(folderUri, fingerprints, metrics);
+      }
+    } catch (error) {
+      console.error('Music scan artwork persistence failed:', error);
+    } finally {
+      if (token === this._scanToken) this._finishScanMetrics(metrics, 'complete');
     }
   }
 
@@ -489,7 +1281,9 @@ export default class SongManager {
       }
 
       if (updatedBatch.length) {
-        await this._persistBatch(updatedBatch).catch(() => {});
+        await this._persistBatch(updatedBatch).catch(error => {
+          console.error('Legacy artwork cache migration failed to persist:', error);
+        });
       }
     }
   }
@@ -513,7 +1307,9 @@ export default class SongManager {
         }
       }
       onUpdate?.([...this.allSongs]);
-      this._migrateLegacyArtworkCache(this.allSongs).catch(() => {});
+      this._migrateLegacyArtworkCache(this.allSongs).catch(error => {
+        console.error('Legacy artwork cache migration failed:', error);
+      });
       return this.allSongs;
     }
     // Return empty array if no cached songs.
@@ -536,10 +1332,30 @@ export default class SongManager {
         const cached = this._metadataCache.get(song.id);
         // Return if cached and not a placeholder.
         if (cached && cached.artist !== 'Loading...') {
-          const coverUri = await cacheArtworkFromDataUri(song.id || song.uri, cached.cover);
+          let coverUri = await cacheArtworkFromDataUri(song.id || song.uri, cached.cover);
+          if (!coverUri && !this._isScanning) {
+            const artwork = await this._extractArtworkDeduplicated(
+              song.id,
+              song.uri
+            );
+            coverUri = artwork.cover;
+          }
           if (coverUri !== cached.cover) {
             cached.cover = coverUri;
             song.setCover(coverUri);
+            if (!this._isScanning) {
+              this.db?.saveSong({
+                id: song.id,
+                title: cached.title,
+                artist: cached.artist,
+                album: cached.album,
+                uri: song.uri,
+                duration: song.duration,
+                cover: coverUri,
+              }).catch(error => {
+                console.error('Cached artwork update failed to persist:', error);
+              });
+            }
           }
           return {
             id: song.id,
@@ -556,7 +1372,14 @@ export default class SongManager {
       if (!this._isScanning) {
         const dbCached = await this.db.getSongById(song.id);
         if (dbCached && dbCached.artist && dbCached.artist !== 'Loading...') {
-          const coverUri = await cacheArtworkFromDataUri(song.id || song.uri, dbCached.cover);
+          let coverUri = await cacheArtworkFromDataUri(song.id || song.uri, dbCached.cover);
+          if (!coverUri) {
+            const artwork = await this._extractArtworkDeduplicated(
+              song.id,
+              song.uri
+            );
+            coverUri = artwork.cover;
+          }
           const normalized = {
             title: dbCached.title,
             artist: dbCached.artist,
@@ -567,7 +1390,9 @@ export default class SongManager {
           this._metadataCache.set(song.id, normalized);
           if (coverUri !== dbCached.cover) {
             song.setCover(coverUri);
-            this.db?.saveSong({ ...dbCached, cover: coverUri }).catch(() => {});
+            this.db?.saveSong({ ...dbCached, cover: coverUri }).catch(error => {
+              console.error('Cached artwork update failed to persist:', error);
+            });
           }
           return { ...dbCached, cover: coverUri };
         }
@@ -575,13 +1400,22 @@ export default class SongManager {
 
       // Tier 3: Extract tags from file (deduplicated with any concurrent scan worker).
       const meta = await this._extractTagsDeduplicated(song.id, song.uri, song.title);
+      const artwork = this._isScanning
+        ? { cover: null }
+        : await this._extractArtworkDeduplicated(song.id, song.uri);
 
       // Merge extracted metadata with fallbacks.
       const merged = {
-        title: meta?.title || song.title,
-        artist: meta?.artist || song.artist || 'Unknown Artist',
-        album: meta?.album || song.album || 'Unknown Album',
-        cover: meta?.cover || (song.cover && !song.cover.startsWith('data:image/') ? song.cover : null)
+        title: meta?.hasTitle && isUsefulMetadata(meta.title)
+          ? meta.title
+          : song.title || meta?.title,
+        artist: meta?.hasArtist && isUsefulMetadata(meta.artist, ['unknown artist'])
+          ? meta.artist
+          : song.artist || meta?.artist || 'Unknown Artist',
+        album: meta?.hasAlbum && isUsefulMetadata(meta.album, ['unknown album'])
+          ? meta.album
+          : song.album || meta?.album || 'Unknown Album',
+        cover: artwork.cover || song.cover || null,
       };
 
       // Update Song object with new metadata.
@@ -609,7 +1443,9 @@ export default class SongManager {
 
       // Tier 5: Persist to database asynchronously unless a scan batch is already handling persistence.
       if (!this._isScanning) {
-        this.db?.saveSong(result).catch(() => {});
+        this.db?.saveSong(result).catch(error => {
+          console.error('On-demand metadata failed to persist:', error);
+        });
       }
 
       return result;

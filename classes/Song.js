@@ -154,6 +154,9 @@ async function toTrack(song, includeArtwork = true) {
 // This refreshes the notification display when metadata becomes available.
 async function updateTrackMetadata(song) {
   try {
+    // Queue metadata only needs refreshing for the active track.
+    if (!song?.id || String(song.id) !== String(activeSongId)) return;
+
     // Metadata updates are optional; skip until TrackPlayer is initialized.
     if (!playerReady) {
       if (playerInitPromise) {
@@ -163,8 +166,6 @@ async function updateTrackMetadata(song) {
       }
     }
 
-    // Skip if the song lacks an ID.
-    if (!song?.id) return;
     // Skip if the API method is not available (older Track Player versions).
     if (typeof TrackPlayer.updateMetadataForTrack !== 'function') return;
 

@@ -42,6 +42,10 @@ const songLibraryService = {
     return Array.isArray(songs) ? songs.map(toSongInstance).filter(Boolean) : [];
   },
 
+  hasIncompleteMetadata(song) {
+    return getSongManager().hasIncompleteMetadata(song);
+  },
+
   async getSongById(id) {
     const song = await getDb().getSongById(id);
     return toSongInstance(song);
@@ -55,6 +59,19 @@ const songLibraryService = {
     const songInstance = typeof song === 'string' ? await this.getSongById(song) : toSongInstance(song);
     if (!songInstance) return null;
     return getSongManager().loadCoverOnDemand(songInstance);
+  },
+
+  configureScanConcurrency(metadataWorkers, artworkWorkers) {
+    getSongManager().setScanConcurrency(metadataWorkers, artworkWorkers);
+  },
+
+  getLastScanStats() {
+    const stats = getSongManager().lastScanStats;
+    return stats ? { ...stats } : null;
+  },
+
+  getPersistenceStatus() {
+    return getDb().getPersistenceStatus();
   },
 
   getDb,

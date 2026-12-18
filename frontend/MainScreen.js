@@ -1,7 +1,7 @@
 // Main screen: displays song list, playback bar, and folder selection.
 // React and React Native primitives used across the component.
 import React, { useState, useRef, useEffect } from 'react';
-import { View, Text, TouchableOpacity, StyleSheet, FlatList, Image } from 'react-native';
+import { Alert, View, Text, TouchableOpacity, StyleSheet, FlatList, Image } from 'react-native';
 
 // UI sub-component that renders each song row.
 import SongItem from './SongItem';
@@ -209,11 +209,20 @@ const seleccionarCarpeta = async () => {
   if (permissions.granted) {
     setLoading(true);
     const folderUri = permissions.directoryUri;
-    
-    await scanFolder(folderUri, (updatedList) => {
-      setScanCount(updatedList.length || 0);
-    });
-    setLoading(false);
+
+    try {
+      await scanFolder(folderUri, updatedList => {
+        setScanCount(updatedList.length || 0);
+      });
+    } catch (error) {
+      console.error('Music folder scan failed:', error);
+      Alert.alert(
+        'Scan failed',
+        error?.message || 'The music library could not be saved.'
+      );
+    } finally {
+      setLoading(false);
+    }
   }
 };
 
