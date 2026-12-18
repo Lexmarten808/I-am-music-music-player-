@@ -42,6 +42,10 @@ const songLibraryService = {
     return Array.isArray(songs) ? songs.map(toSongInstance).filter(Boolean) : [];
   },
 
+  hasIncompleteMetadata(song) {
+    return getSongManager().hasIncompleteMetadata(song);
+  },
+
   async getSongById(id) {
     const song = await getDb().getSongById(id);
     return toSongInstance(song);
@@ -64,6 +68,10 @@ const songLibraryService = {
   getLastScanStats() {
     const stats = getSongManager().lastScanStats;
     return stats ? { ...stats } : null;
+  },
+
+  getPersistenceStatus() {
+    return getDb().getPersistenceStatus();
   },
 
   getDb,

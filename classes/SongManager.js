@@ -68,11 +68,18 @@ function isUsefulMetadata(value, placeholders = []) {
     !placeholders.includes(value.trim().toLowerCase());
 }
 
+function hasReusableTitle(title, uri) {
+  const normalizedTitle = String(title || '').trim().toLowerCase();
+  const filenameTitle = decodeFilename(uri).trim().toLowerCase();
+  return isUsefulMetadata(title, ['unknown title', 'unkwown title', 'loading...']) &&
+    normalizedTitle !== filenameTitle;
+}
+
 function hasReusableMetadata(record) {
   return !!record &&
-    isUsefulMetadata(record.title, ['unknown title', 'loading...']) &&
-    isUsefulMetadata(record.artist, ['loading...']) &&
-    isUsefulMetadata(record.album, ['loading...']);
+    hasReusableTitle(record.title, record.uri || record.id) &&
+    isUsefulMetadata(record.artist, ['unknown artist', 'loading...']) &&
+    isUsefulMetadata(record.album, ['unknown album', 'loading...']);
 }
 
 function createFingerprint(info) {
@@ -269,7 +276,7 @@ function fingerprintStorageKey(folderUri) {
 }
 
 function decodeFilename(uri) {
-  const raw = String(uri || '').split('%2F').pop() || 'Unknown Title';
+  const raw = String(uri || '').split(/(?:%2f|\/)/i).pop() || 'Unknown Title';
   try {
     return decodeURIComponent(raw).replace(/\.(mp3|wav|Y2meta|.app)$/i, '');
   } catch {
@@ -328,6 +335,10 @@ export default class SongManager {
     );
   }
 
+  hasIncompleteMetadata(song) {
+    return !hasReusableMetadata(song);
+  }
+
   async _loadFingerprints(folderUri, metrics) {
     const startedAt = now();
     try {
@@ -362,9 +373,10 @@ export default class SongManager {
     }
   }
 
-  _finishScanMetrics(metrics) {
+  _finishScanMetrics(metrics, phase = 'complete') {
     const { startedAt, ...stats } = metrics;
     stats.totalScanMs = now() - startedAt;
+    stats.phase = phase;
     stats.timingScope = 'Cumulative worker-stage durations; parallel stages can overlap.';
     this.lastScanStats = { ...stats };
     console.info('[MusicScan] performance', this.lastScanStats);
@@ -397,6 +409,7 @@ export default class SongManager {
       parseFailures: 0,
       artworkFailures: 0,
       databaseWriteFailures: 0,
+      artworkDatabaseWriteFailures: 0,
       fingerprintStorageFailures: 0,
       fileReadOperations: 0,
       databaseWriteBatches: 0,
@@ -490,32 +503,27 @@ export default class SongManager {
 
       if (!songs.length) {
         this._isScanning = false;
-        this._finishScanMetrics(metrics);
+        this._finishScanMetrics(metrics, 'complete');
         return songs;
       }
 
-      // Metadata and artwork continue after the initial song list is displayed.
+      // Keep the initial list responsive, but don't finish scanning until basic
+      // metadata and its SQLite batches have been persisted.
       this._scanPromise = this.processMetadatosEnLotes(songs, scanToken, {
         folderUri,
         existingByUri,
         previousFingerprints,
         metrics,
-      }).catch(error => {
-        console.error('Music scan processing failed:', error);
-        if (scanToken === this._scanToken) {
-          this._isScanning = false;
-          metrics.failedFiles += 1;
-          this._finishScanMetrics(metrics);
-        }
       });
+      await this._scanPromise;
 
       return songs;
     } catch (e) {
       console.error('scanFolder error:', e);
       this._isScanning = false;
       metrics.failedFiles += 1;
-      this._finishScanMetrics(metrics);
-      return [];
+      this._finishScanMetrics(metrics, 'failed');
+      throw e;
     }
   }
 
@@ -833,27 +841,28 @@ export default class SongManager {
     return task;
   }
 
-  async _persistBatch(batch, metrics) {
-    if (!batch?.length || !this.db) return;
+  async _persistBatch(batch, metrics, failureMetric = 'databaseWriteFailures') {
+    if (!batch?.length) return true;
+    if (!this.db) throw new Error('Database manager is unavailable');
     const startedAt = now();
-    if (typeof this.db.saveSongsBatch === 'function') {
-      try {
+    try {
+      if (typeof this.db.saveSongsBatch === 'function') {
         const saved = await this.db.saveSongsBatch(batch);
-        if (saved === false && metrics) metrics.databaseWriteFailures += 1;
-        return;
-      } finally {
-        if (metrics) {
-          metrics.databaseWriteMs += now() - startedAt;
-          metrics.databaseWriteBatches += 1;
+        if (saved !== true) {
+          throw new Error('Database batch did not confirm persistent storage');
+        }
+        return true;
+      }
+
+      for (const item of batch) {
+        const saved = await this.db.saveSong(item);
+        if (saved !== true) {
+          throw new Error('Database save did not confirm persistent storage');
         }
       }
-    }
-    try {
-      for (const item of batch) {
-        await this.db.saveSong(item);
-      }
+      return true;
     } catch (error) {
-      if (metrics) metrics.databaseWriteFailures += 1;
+      if (metrics) metrics[failureMetric] += 1;
       throw error;
     } finally {
       if (metrics) {
@@ -912,21 +921,25 @@ export default class SongManager {
     const pendingDbBatch = [];
     const artworkJobs = [];
     const fingerprints = {};
+    let basicPersistenceError = null;
 
     const flushDbBatch = async (force = false) => {
       while (pendingDbBatch.length >= DB_BATCH_SIZE || (force && pendingDbBatch.length)) {
+        if (basicPersistenceError) throw basicPersistenceError;
         const chunk = pendingDbBatch.splice(0, DB_BATCH_SIZE);
-        await this._persistBatch(chunk, metrics).catch(error => {
-          metrics.databaseWriteFailures += 1;
-          console.error('Music scan database batch failed:', error);
-        });
+        try {
+          await this._persistBatch(chunk, metrics);
+        } catch (error) {
+          basicPersistenceError = error;
+          throw error;
+        }
       }
     };
 
     const worker = async () => {
-      while (index < songs.length) {
+      while (index < songs.length && !basicPersistenceError) {
         const song = songs[index++];
-        if (token !== this._scanToken) return;
+        if (token !== this._scanToken || basicPersistenceError) return;
 
         const uri = String(song.uri || song.id);
         const existing = existingByUri.get(uri);
@@ -947,7 +960,7 @@ export default class SongManager {
           metrics.fileInfoMs += now() - infoStartedAt;
         }
 
-        if (token !== this._scanToken) return;
+        if (token !== this._scanToken || basicPersistenceError) return;
         const fingerprintComparison = compareFingerprints(
           previousFingerprint,
           currentFingerprint
@@ -1011,28 +1024,30 @@ export default class SongManager {
             metrics,
             fileInfo
           );
-          if (token !== this._scanToken) return;
+          if (token !== this._scanToken || basicPersistenceError) return;
 
           if (!meta?.hasTitle && !meta?.hasArtist && !meta?.hasAlbum) {
             metrics.failedFiles += 1;
           }
           const processingStartedAt = now();
-          const title = meta?.hasTitle &&
-            isUsefulMetadata(meta.title, ['unknown title', 'loading...'])
+          const extractedTitle = meta?.hasTitle &&
+            isUsefulMetadata(meta.title, ['unknown title', 'unkwown title', 'loading...'])
               ? meta.title
-              : isUsefulMetadata(existing?.title, ['unknown title', 'loading...'])
-                ? existing.title
-                : meta?.title || decodeFilename(uri);
+              : null;
+          const existingTitle = hasReusableTitle(existing?.title, uri)
+            ? existing.title
+            : null;
+          const title = extractedTitle || existingTitle || meta?.title || decodeFilename(uri);
           const artist = meta?.hasArtist &&
             isUsefulMetadata(meta.artist, ['unknown artist', 'loading...'])
               ? meta.artist
-              : isUsefulMetadata(existing?.artist, ['loading...'])
+              : isUsefulMetadata(existing?.artist, ['unknown artist', 'loading...'])
                 ? existing.artist
                 : meta?.artist || 'Unknown Artist';
           const album = meta?.hasAlbum &&
             isUsefulMetadata(meta.album, ['unknown album', 'loading...'])
               ? meta.album
-              : isUsefulMetadata(existing?.album, ['loading...'])
+              : isUsefulMetadata(existing?.album, ['unknown album', 'loading...'])
                 ? existing.album
                 : meta?.album || 'Unknown Album';
           const duration = Number(existing?.duration) > 0
@@ -1061,13 +1076,13 @@ export default class SongManager {
           });
 
           const fileChanged = fingerprintComparison === false;
-          if (fileChanged || !existing || !cover) {
-            const cachedArtwork = fileChanged
-              ? null
-              : await this._resolveCachedArtwork(song.id, cover, metrics);
-            if (cachedArtwork) {
-              song.setCover(cachedArtwork);
-              fingerprint.artworkChecked = true;
+          const cachedArtwork = fileChanged
+            ? null
+            : await this._resolveCachedArtwork(song.id, cover, metrics);
+          if (cachedArtwork) {
+            song.setCover(cachedArtwork);
+            fingerprint.artworkChecked = true;
+            if (cachedArtwork !== cover) {
               pendingDbBatch.push({
                 id: song.id,
                 title,
@@ -1077,11 +1092,9 @@ export default class SongManager {
                 duration,
                 cover: cachedArtwork,
               });
-            } else if (meta?.hasArtwork || !meta?.artworkKnown) {
-              artworkJobs.push({ song, fingerprint, overwrite: fileChanged });
-            } else {
-              fingerprint.artworkChecked = true;
             }
+          } else if (meta?.hasArtwork || !meta?.artworkKnown) {
+            artworkJobs.push({ song, fingerprint, overwrite: fileChanged });
           } else {
             fingerprint.artworkChecked = true;
           }
@@ -1092,6 +1105,7 @@ export default class SongManager {
           });
           this._notifyUpdate();
         } catch (error) {
+          if (basicPersistenceError) return;
           metrics.failedFiles += 1;
           console.warn(`Music scan failed for ${decodeFilename(uri)}:`, error);
         }
@@ -1105,6 +1119,7 @@ export default class SongManager {
           worker
         )
       );
+      if (basicPersistenceError) throw basicPersistenceError;
       await flushDbBatch(true);
       if (token !== this._scanToken) return;
 
@@ -1119,85 +1134,113 @@ export default class SongManager {
         failedFiles: metrics.failedFiles,
         bytesRead: metrics.bytesRead,
       });
+      this._finishScanMetrics(metrics, 'basic-metadata');
+      this._artworkPromise = this._processArtworkJobs(
+        artworkJobs,
+        fingerprints,
+        folderUri,
+        token,
+        metrics
+      );
+    } catch (error) {
+      if (token === this._scanToken) {
+        this._isScanning = false;
+        this._notifyUpdate(true);
+      }
+      throw error;
+    }
+  }
 
-      let artworkIndex = 0;
-      const pendingArtworkDbBatch = [];
-      const flushArtworkBatch = async (force = false) => {
-        while (
-          pendingArtworkDbBatch.length >= DB_BATCH_SIZE ||
-          (force && pendingArtworkDbBatch.length)
-        ) {
-          const chunk = pendingArtworkDbBatch.splice(0, DB_BATCH_SIZE);
-          await this._persistBatch(chunk, metrics).catch(error => {
-            metrics.databaseWriteFailures += 1;
-            console.error('Music scan artwork database batch failed:', error);
-          });
+  async _processArtworkJobs(artworkJobs, fingerprints, folderUri, token, metrics) {
+    let artworkIndex = 0;
+    let artworkPersistenceError = null;
+    const pendingArtworkDbBatch = [];
+    const flushArtworkBatch = async (force = false) => {
+      while (
+        pendingArtworkDbBatch.length >= DB_BATCH_SIZE ||
+        (force && pendingArtworkDbBatch.length)
+      ) {
+        if (artworkPersistenceError) throw artworkPersistenceError;
+        const chunk = pendingArtworkDbBatch.splice(0, DB_BATCH_SIZE);
+        try {
+          await this._persistBatch(
+            chunk,
+            metrics,
+            'artworkDatabaseWriteFailures'
+          );
+        } catch (error) {
+          artworkPersistenceError = error;
+          throw error;
         }
-      };
+      }
+    };
 
-      const artworkWorker = async () => {
-        while (artworkIndex < artworkJobs.length) {
-          const job = artworkJobs[artworkIndex++];
+    const artworkWorker = async () => {
+      while (artworkIndex < artworkJobs.length && !artworkPersistenceError) {
+        const job = artworkJobs[artworkIndex++];
+        if (token !== this._scanToken || artworkPersistenceError) return;
+        let result;
+        try {
+          result = await this._extractArtworkDeduplicated(
+            job.song.id,
+            job.song.uri,
+            metrics,
+            job.overwrite,
+            true
+          );
           if (token !== this._scanToken) return;
-          try {
-            const result = await this._extractArtworkDeduplicated(
-              job.song.id,
-              job.song.uri,
-              metrics,
-              job.overwrite,
-              true
-            );
-            if (token !== this._scanToken) return;
-            metrics.artworkFilesProcessed += 1;
-            if (!result.successful) {
-              metrics.artworkFailures += 1;
-            }
-            job.fingerprint.artworkChecked = result.successful;
-            if (result.cover) {
-              job.song.setCover(result.cover);
-              const metadata = this._metadataCache.get(job.song.id);
-              if (metadata) metadata.cover = result.cover;
-              pendingArtworkDbBatch.push({
-                id: job.song.id,
-                title: job.song.title,
-                artist: job.song.artist,
-                album: job.song.album,
-                uri: job.song.uri,
-                duration: job.song.duration,
-                cover: result.cover,
-              });
-              Song.updateTrackMetadata(job.song).catch(error => {
-                console.error('Music scan artwork track update failed:', error);
-              });
-              this._notifyUpdate();
-            }
-            await flushArtworkBatch(false);
-          } catch (error) {
-            metrics.artworkFailures += 1;
-            console.warn(`Music artwork extraction failed for ${job.song.title}:`, error);
-          }
+          metrics.artworkFilesProcessed += 1;
+          if (!result.successful) metrics.artworkFailures += 1;
+          job.fingerprint.artworkChecked = result.successful;
+        } catch (error) {
+          metrics.artworkFailures += 1;
+          console.warn(`Music artwork extraction failed for ${job.song.title}:`, error);
+          continue;
         }
-      };
 
+        if (result.cover) {
+          job.song.setCover(result.cover);
+          const metadata = this._metadataCache.get(job.song.id);
+          if (metadata) metadata.cover = result.cover;
+          pendingArtworkDbBatch.push({
+            id: job.song.id,
+            title: job.song.title,
+            artist: job.song.artist,
+            album: job.song.album,
+            uri: job.song.uri,
+            duration: job.song.duration,
+            cover: result.cover,
+          });
+          Song.updateTrackMetadata(job.song).catch(error => {
+            console.error('Music scan artwork track update failed:', error);
+          });
+          this._notifyUpdate();
+        }
+        try {
+          await flushArtworkBatch(false);
+        } catch (error) {
+          if (!artworkPersistenceError) artworkPersistenceError = error;
+          return;
+        }
+      }
+    };
+
+    try {
       await Promise.all(
         Array.from(
           { length: Math.min(this.artworkConcurrency, artworkJobs.length) },
           artworkWorker
         )
       );
+      if (artworkPersistenceError) throw artworkPersistenceError;
       await flushArtworkBatch(true);
-
       if (token === this._scanToken) {
         await this._saveFingerprints(folderUri, fingerprints, metrics);
-        this._finishScanMetrics(metrics);
       }
     } catch (error) {
-      if (token === this._scanToken) {
-        this._isScanning = false;
-        metrics.failedFiles += 1;
-        this._notifyUpdate(true);
-        throw error;
-      }
+      console.error('Music scan artwork persistence failed:', error);
+    } finally {
+      if (token === this._scanToken) this._finishScanMetrics(metrics, 'complete');
     }
   }
 
@@ -1238,7 +1281,9 @@ export default class SongManager {
       }
 
       if (updatedBatch.length) {
-        await this._persistBatch(updatedBatch).catch(() => {});
+        await this._persistBatch(updatedBatch).catch(error => {
+          console.error('Legacy artwork cache migration failed to persist:', error);
+        });
       }
     }
   }
@@ -1262,7 +1307,9 @@ export default class SongManager {
         }
       }
       onUpdate?.([...this.allSongs]);
-      this._migrateLegacyArtworkCache(this.allSongs).catch(() => {});
+      this._migrateLegacyArtworkCache(this.allSongs).catch(error => {
+        console.error('Legacy artwork cache migration failed:', error);
+      });
       return this.allSongs;
     }
     // Return empty array if no cached songs.
@@ -1305,7 +1352,9 @@ export default class SongManager {
                 uri: song.uri,
                 duration: song.duration,
                 cover: coverUri,
-              }).catch(() => {});
+              }).catch(error => {
+                console.error('Cached artwork update failed to persist:', error);
+              });
             }
           }
           return {
@@ -1341,7 +1390,9 @@ export default class SongManager {
           this._metadataCache.set(song.id, normalized);
           if (coverUri !== dbCached.cover) {
             song.setCover(coverUri);
-            this.db?.saveSong({ ...dbCached, cover: coverUri }).catch(() => {});
+            this.db?.saveSong({ ...dbCached, cover: coverUri }).catch(error => {
+              console.error('Cached artwork update failed to persist:', error);
+            });
           }
           return { ...dbCached, cover: coverUri };
         }
@@ -1392,7 +1443,9 @@ export default class SongManager {
 
       // Tier 5: Persist to database asynchronously unless a scan batch is already handling persistence.
       if (!this._isScanning) {
-        this.db?.saveSong(result).catch(() => {});
+        this.db?.saveSong(result).catch(error => {
+          console.error('On-demand metadata failed to persist:', error);
+        });
       }
 
       return result;
