@@ -161,6 +161,42 @@ test('successful SQLite batch writes are readable after transaction completion',
   });
 });
 
+test('file URI changes, exclusions, and removals are written transactionally', async () => {
+  const statements = [];
+  const database = {
+    runAsync: async () => true,
+    withExclusiveTransactionAsync: async callback => callback({
+      runAsync: async (sql, params = []) => {
+        statements.push({ sql, params });
+        return true;
+      },
+      getAllAsync: async sql => {
+        assert.equal(
+          sql,
+          'SELECT queue_song_ids, current_song_id FROM playback_state WHERE id = 1'
+        );
+        return [];
+      },
+    }),
+    getAllAsync: async sql => {
+      assert.equal(sql, 'SELECT uri FROM library_exclusions');
+      return [{ uri: songUri }];
+    },
+  };
+  const manager = makeDatabaseManager(async () => database);
+
+  await manager.moveSongUri(songUri, 'content://music/tree/renamed.mp3');
+  await manager.removeSongFromLibrary('content://music/tree/renamed.mp3', 'content://music/tree/renamed.mp3');
+  await manager.deleteSong('content://music/tree/renamed.mp3');
+  assert.deepEqual(await manager.getExcludedSongUris(), [songUri]);
+
+  assert.ok(statements.some(statement => statement.sql.includes('INSERT INTO songs') &&
+    statement.params[0] === 'content://music/tree/renamed.mp3'));
+  assert.ok(statements.some(statement => statement.sql.includes('INSERT OR IGNORE INTO library_exclusions')));
+  assert.ok(statements.some(statement => statement.sql === 'DELETE FROM library_exclusions WHERE uri = ?'));
+  assert.ok(statements.some(statement => statement.sql === 'DELETE FROM songs WHERE id = ?'));
+});
+
 test('one independent SQLite connection is reused and kept open for manager operations', async () => {
   const db = makeSqlite();
   const openCalls = [];
@@ -444,4 +480,16 @@ test('filename-only and placeholder metadata are incomplete', () => {
     artist: 'Artist',
     album: 'Album',
   }), false);
+});
+
+test('excluded music files remain out of the library after rescanning', async () => {
+  const { manager } = makeSongManager();
+  manager.db.getExcludedSongUris = async () => [songUri];
+  manager._extractTagsDeduplicated = async () => {
+    throw new Error('Excluded files must not be reprocessed');
+  };
+
+  const result = await manager.scanFolder(folderUri);
+  assert.deepEqual(result, []);
+  assert.equal(manager.lastScanStats.discoveredFiles, 0);
 });

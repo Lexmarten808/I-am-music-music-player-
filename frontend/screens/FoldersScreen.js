@@ -149,7 +149,7 @@ function FoldersScreen({
         <View style={styles.infoTextWrap}>
           <Text style={styles.infoTitle}>Supported Local Audio</Text>
           <Text style={styles.infoBody}>
-            Uses Android Storage Access Framework (SAF) to scan MP3 and WAV files and cache embedded album artwork locally for instant offline playback.
+            The library reads MP3 and WAV files through Android SAF. Use Files to manage granted folders; embedded tag and artwork writing is supported for MP3 only.
           </Text>
         </View>
       </View>

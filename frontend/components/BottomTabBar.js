@@ -8,6 +8,7 @@ const TABS = [
   { key: 'library', label: 'Library', icon: 'library-music' },
   { key: 'playlists', label: 'Playlists', icon: 'queue-music' },
   { key: 'folders', label: 'Folders', icon: 'folder-open' },
+  { key: 'manager', label: 'Files', icon: 'drive-file-move' },
   { key: 'settings', label: 'Settings', icon: 'tune' },
 ];
 

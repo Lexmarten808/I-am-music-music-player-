@@ -435,7 +435,7 @@ export default class SongManager {
       // Save the folder URI for auto-load on next app launch.
       await AsyncStorage.setItem(LAST_FOLDER_KEY, folderUri);
 
-      const [files, cachedRecords, previousFingerprints] = await Promise.all([
+      const [files, cachedRecords, previousFingerprints, excludedUris] = await Promise.all([
         (async () => {
           const startedAt = now();
           try {
@@ -453,12 +453,15 @@ export default class SongManager {
           }
         })(),
         this._loadFingerprints(folderUri, metrics),
+        this.db.getExcludedSongUris?.() || Promise.resolve([]),
       ]);
 
       // Filter to only MP3 and WAV audio files.
       const filterStartedAt = now();
+      const excludedSet = new Set(excludedUris || []);
       const audioFiles = files.filter(
         f => typeof f === 'string' &&
+          !excludedSet.has(f) &&
           (f.toLowerCase().endsWith('.mp3') || f.toLowerCase().endsWith('.wav'))
       );
       metrics.fileFilterMs += now() - filterStartedAt;
@@ -1363,6 +1366,7 @@ export default class SongManager {
             );
             coverUri = artwork.cover;
           }
+
           if (coverUri !== cached.cover) {
             cached.cover = coverUri;
             song.setCover(coverUri);
@@ -1477,6 +1481,23 @@ export default class SongManager {
       console.warn("Error en loadCoverOnDemand:", e);
       return null;
     }
+  }
+
+  async refreshArtworkOnDemand(song) {
+    if (!song?.uri || !song?.id) throw new TypeError('A saved music file is required');
+    const artwork = await this.getArtwork(song.uri, song.id, null, true);
+    if (!artwork.successful) {
+      throw new Error('The embedded artwork could not be read after the file was updated.');
+    }
+    const updated = { ...song, cover: artwork.cover || null };
+    await this.db.saveSong(updated);
+    this._metadataCache.set(song.id, {
+      title: updated.title,
+      artist: updated.artist,
+      album: updated.album,
+      cover: updated.cover,
+    });
+    return updated;
   }
 
 }
