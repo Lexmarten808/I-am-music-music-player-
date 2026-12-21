@@ -314,6 +314,7 @@ export default class SongManager {
     this._inFlightArtwork = new Map();
     // Flag indicating whether a scan is currently in progress.
     this._isScanning = false;
+    this._activeScanMetrics = null;
     // Token to invalidate stale scans if a new scan starts.
     this._scanToken = 0;
     // Timestamp of the last UI update (throttles frequent updates).
@@ -379,6 +380,7 @@ export default class SongManager {
     stats.phase = phase;
     stats.timingScope = 'Cumulative worker-stage durations; parallel stages can overlap.';
     this.lastScanStats = { ...stats };
+    if (this._activeScanMetrics === metrics) this._activeScanMetrics = null;
     console.info('[MusicScan] performance', this.lastScanStats);
   }
 
@@ -400,6 +402,7 @@ export default class SongManager {
       basicMetadataScanMs: 0,
       totalScanMs: 0,
       discoveredFiles: 0,
+      completedFiles: 0,
       processedFiles: 0,
       skippedFiles: 0,
       failedFiles: 0,
@@ -426,6 +429,7 @@ export default class SongManager {
       }
       // Mark scanning as in progress.
       this._isScanning = true;
+      this._activeScanMetrics = metrics;
       // Increment scan token to invalidate any stale background jobs.
       const scanToken = ++this._scanToken;
       // Save the folder URI for auto-load on next app launch.
@@ -499,7 +503,10 @@ export default class SongManager {
       // Store the UI update callback for later notifications.
       this._onUpdate = onUpdate;
       // Notify UI with the initial song list (songs will have "Loading..." as artist initially).
-      this._onUpdate?.([...this.allSongs]);
+      this._onUpdate?.([...this.allSongs], {
+        completedFiles: metrics.completedFiles,
+        totalFiles: metrics.discoveredFiles,
+      });
 
       if (!songs.length) {
         this._isScanning = false;
@@ -549,7 +556,16 @@ export default class SongManager {
     // Update timestamp for next throttle check.
     this._lastUiUpdateAt = now;
     // Invoke callback with a shallow copy of the songs array.
-    this._onUpdate([...this.allSongs]);
+    const metrics = this._activeScanMetrics;
+    this._onUpdate(
+      [...this.allSongs],
+      metrics
+        ? {
+            completedFiles: metrics.completedFiles,
+            totalFiles: metrics.discoveredFiles,
+          }
+        : null
+    );
   }
 
   // --- Bounded Metadata Extraction from Files ---
@@ -1013,6 +1029,8 @@ export default class SongManager {
               cover: cachedArtwork || song.cover || null,
             });
             await flushDbBatch(false);
+            metrics.completedFiles += 1;
+            this._notifyUpdate();
             continue;
           }
 
@@ -1103,10 +1121,13 @@ export default class SongManager {
           Song.updateTrackMetadata(song).catch(error => {
             console.error('Music scan track metadata update failed:', error);
           });
+          metrics.completedFiles += 1;
           this._notifyUpdate();
         } catch (error) {
           if (basicPersistenceError) return;
           metrics.failedFiles += 1;
+          metrics.completedFiles += 1;
+          this._notifyUpdate();
           console.warn(`Music scan failed for ${decodeFilename(uri)}:`, error);
         }
       }
@@ -1326,6 +1347,8 @@ export default class SongManager {
   // Loads metadata for a single song (useful for UI list scrolling).
   // Uses multi-tier caching: memory → DB → deduplicated file extraction.
   async loadCoverOnDemand(song) {
+    if (this._isScanning) return null;
+
     try {
       // Tier 1: Check in-memory cache first (fastest, <1ms).
       if (this._metadataCache.has(song.id)) {
