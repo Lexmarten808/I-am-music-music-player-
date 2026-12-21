@@ -102,7 +102,7 @@ function SettingsScreen({
         <SettingsRow
           icon="graphic-eq"
           title="I am music"
-          subtitle="Offline mobile music player • v0.1.0"
+          subtitle="Offline mobile music player • v1"
         />
       </View>
     </ScrollView>
