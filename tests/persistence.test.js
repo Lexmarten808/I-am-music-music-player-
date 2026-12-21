@@ -252,6 +252,25 @@ test('scan completion waits for basic metadata batch persistence', async () => {
   assert.equal(scanResolved, true);
 });
 
+test('on-demand metadata loading does not compete with an active scan', async () => {
+  const { manager } = makeSongManager();
+  let metadataExtractions = 0;
+  manager._isScanning = true;
+  manager._extractTagsDeduplicated = async () => {
+    metadataExtractions += 1;
+    return null;
+  };
+
+  const result = await manager.loadCoverOnDemand({
+    id: songUri,
+    uri: songUri,
+    title: 'song',
+  });
+
+  assert.equal(result, null);
+  assert.equal(metadataExtractions, 0);
+});
+
 test('a failed basic metadata batch rejects the scan and is counted', async () => {
   const { manager } = makeSongManager({
     saveSongsBatch: async () => {
@@ -349,7 +368,14 @@ test('placeholder records are reprocessed while unchanged complete records are s
     return { successful: true, cover: null };
   };
 
-  await manager.scanFolder(folderUri);
+  const progressUpdates = [];
+  await manager.scanFolder(folderUri, (_songs, progress) => {
+    progressUpdates.push(progress);
+  });
+  assert.deepEqual(progressUpdates[0], { completedFiles: 0, totalFiles: 1 });
+  assert.ok(progressUpdates.some(progress =>
+    progress?.completedFiles === 1 && progress.totalFiles === 1
+  ));
   assert.equal(metadataReads, 1);
   assert.equal(artworkReads, 0);
   assert.equal(songs.get(songUri).title, 'Recovered title');
