@@ -30,6 +30,10 @@ function reducer(state, action) {
       const next = !!action.payload;
       return state.isShuffle === next ? state : { ...state, isShuffle: next };
     }
+    case 'SET_REPEAT_MODE': {
+      const next = ['off', 'all', 'one'].includes(action.payload) ? action.payload : 'off';
+      return state.repeatMode === next ? state : { ...state, repeatMode: next };
+    }
     case 'CYCLE_REPEAT': {
       const next =
         state.repeatMode === 'off' ? 'all' : state.repeatMode === 'all' ? 'one' : 'off';
@@ -177,6 +181,7 @@ export function PlaybackProvider({ children }) {
       setIndex: (index) => dispatch({ type: 'SET_INDEX', payload: index }),
       toggleShuffle: () => dispatch({ type: 'TOGGLE_SHUFFLE' }),
       setShuffle: (value) => dispatch({ type: 'SET_SHUFFLE', payload: value }),
+      setRepeatMode: (value) => dispatch({ type: 'SET_REPEAT_MODE', payload: value }),
       cycleRepeat: () => dispatch({ type: 'CYCLE_REPEAT' }),
       pushHistory: (index) => dispatch({ type: 'PUSH_HISTORY', payload: index }),
       popHistory: () => dispatch({ type: 'POP_HISTORY' }),
