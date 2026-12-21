@@ -1,5 +1,5 @@
 // React Native Track Player for audio playback and notifications.
-import TrackPlayer, { Capability, Event, State } from 'react-native-track-player';
+import TrackPlayer, { Capability, Event, RepeatMode, State } from 'react-native-track-player';
 // FileSystem API for caching artwork to internal app cache.
 import * as FileSystem from 'expo-file-system/legacy';
 
@@ -11,6 +11,7 @@ let playerInitPromise = null;
 let listenersBound = false;
 // ID of the currently playing song.
 let activeSongId = null;
+let selectedPlaybackQueue = null;
 // Cache version for the playable song registry.
 let songRegistryVersion = 0;
 // Cached playable songs and their indexes for quick skips.
@@ -40,6 +41,9 @@ function extractState(playbackState) {
 
 // Returns all registered songs that have valid URIs (playable songs).
 function getSongsInOrder() {
+  if (selectedPlaybackQueue) {
+    return selectedPlaybackQueue.filter(song => !!song?.uri);
+  }
   return Array.from(songRegistry.values()).filter(song => !!song?.uri);
 }
 
@@ -66,6 +70,20 @@ function getQueueSignature(songs) {
 async function ensurePlayableQueue(songs) {
   const signature = getQueueSignature(songs);
   if (playableQueueSignature === signature) return;
+
+  if (!songs.length) {
+    await TrackPlayer.reset();
+    playableQueueSignature = '';
+    return;
+  }
+
+  const existingQueue = typeof TrackPlayer.getQueue === 'function'
+    ? await TrackPlayer.getQueue().catch(() => [])
+    : [];
+  if (getQueueSignature(existingQueue || []) === signature) {
+    playableQueueSignature = signature;
+    return;
+  }
 
   const queue = songs.map(song => ({
     id: String(song.id),
@@ -333,6 +351,78 @@ export default class Song {
   // Static wrapper to update an existing track's metadata in the player.
   static async updateTrackMetadata(song) {
     await updateTrackMetadata(song);
+  }
+
+  static async setPlaybackQueue(songs) {
+    if (!Array.isArray(songs)) {
+      throw new TypeError('A playback queue must be an array.');
+    }
+    await ensurePlayer();
+    bindGlobalListeners();
+    const activeTrack = typeof TrackPlayer.getActiveTrack === 'function'
+      ? await TrackPlayer.getActiveTrack().catch(() => undefined)
+      : undefined;
+    const activeId = activeTrack?.id || activeSongId;
+    const wasPlaying = typeof TrackPlayer.getPlaybackState === 'function'
+      ? extractState(await TrackPlayer.getPlaybackState().catch(() => undefined)) === State.Playing
+      : false;
+    selectedPlaybackQueue = Array.from(new Map(
+      songs.filter(song => song?.uri).map(song => [String(song.id), song])
+    ).values());
+    songRegistryVersion += 1;
+    cachedPlayableSongs = null;
+    cachedPlayableIndexById = new Map();
+    await ensurePlayableQueue(getSongsInOrder());
+    const targetIndex = selectedPlaybackQueue.findIndex(
+      song => String(song.id) === String(activeId)
+    );
+    if (targetIndex >= 0) {
+      const currentTrack = typeof TrackPlayer.getActiveTrack === 'function'
+        ? await TrackPlayer.getActiveTrack().catch(() => undefined)
+        : undefined;
+      if (String(currentTrack?.id) !== String(activeId)) {
+        await TrackPlayer.skip(targetIndex);
+        if (wasPlaying) await TrackPlayer.play();
+      }
+    } else if (activeId) {
+      activeSongId = null;
+      for (const song of songRegistry.values()) song.isPlaying = false;
+      notifyActiveSongChange(null, false);
+    }
+  }
+
+  static async restorePlaybackQueue(songs, currentSongId) {
+    const activeTrack = typeof TrackPlayer.getActiveTrack === 'function'
+      ? await TrackPlayer.getActiveTrack().catch(() => undefined)
+      : undefined;
+    await Song.setPlaybackQueue(songs);
+    const targetId = [activeTrack?.id, currentSongId]
+      .find(id => id && selectedPlaybackQueue.some(song => String(song.id) === String(id)));
+    if (!targetId) return;
+    const currentTrack = typeof TrackPlayer.getActiveTrack === 'function'
+      ? await TrackPlayer.getActiveTrack().catch(() => undefined)
+      : undefined;
+    if (String(currentTrack?.id) !== String(targetId)) {
+      const targetIndex = selectedPlaybackQueue.findIndex(
+        song => String(song.id) === String(targetId)
+      );
+      if (targetIndex >= 0) await TrackPlayer.skip(targetIndex);
+    }
+    activeSongId = String(targetId);
+    const activeSong = songRegistry.get(activeSongId);
+    const state = typeof TrackPlayer.getPlaybackState === 'function'
+      ? extractState(await TrackPlayer.getPlaybackState().catch(() => undefined))
+      : undefined;
+    if (activeSong) activeSong.isPlaying = state === State.Playing;
+    notifyActiveSongChange(activeSongId, state === State.Playing);
+  }
+
+  static async setRepeatMode(mode) {
+    await ensurePlayer();
+    if (typeof TrackPlayer.setRepeatMode !== 'function') return;
+    await TrackPlayer.setRepeatMode(
+      mode === 'all' ? RepeatMode.Queue : RepeatMode.Off
+    );
   }
 
   // --- Constructor ---

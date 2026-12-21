@@ -34,6 +34,10 @@ const playerService = {
     ensureSong(song, 'seek');
     return song.seek(position);
   },
+  setPlaybackQueue: async (songs) => Song.setPlaybackQueue(songs),
+  restorePlaybackQueue: async (songs, currentSongId) =>
+    Song.restorePlaybackQueue(songs, currentSongId),
+  setRepeatMode: async mode => Song.setRepeatMode(mode),
   onActiveSongChange: (listener) => {
     if (Song && typeof Song.onActiveSongChange === 'function') {
       return Song.onActiveSongChange(listener);
