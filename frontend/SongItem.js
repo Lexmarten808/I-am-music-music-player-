@@ -13,6 +13,8 @@ function SongItem({
   isPlaying = false,
   isFavorite = false,
   onPress,
+  onLongPress,
+  onPressOut,
   onToggleFavorite,
 }) {
   const displayTitle = title ?? item?.title ?? 'Unknown Title';
@@ -22,6 +24,8 @@ function SongItem({
   return (
     <TouchableOpacity
       onPress={() => onPress?.(item)}
+      onLongPress={onLongPress}
+      onPressOut={onPressOut}
       activeOpacity={0.72}
       style={[styles.row, isActive && styles.rowActive]}
     >

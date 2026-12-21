@@ -15,6 +15,15 @@ export default function usePlayerControls() {
     (song, position) => (song ? playerService.seek(song, position) : Promise.resolve()),
     []
   );
+  const setQueue = useCallback(songs => playerService.setPlaybackQueue(songs), []);
+  const restoreQueue = useCallback(
+    (songs, currentSongId) => playerService.restorePlaybackQueue(songs, currentSongId),
+    []
+  );
+  const setRepeatMode = useCallback(
+    mode => playerService.setRepeatMode(mode),
+    []
+  );
 
   return {
     loadAndPlay,
@@ -23,5 +32,8 @@ export default function usePlayerControls() {
     toggle,
     stop,
     seek,
+    setQueue,
+    restoreQueue,
+    setRepeatMode,
   };
 }

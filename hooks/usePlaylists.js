@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import songLibraryService from '../services/songLibraryService';
 
-const PLAYLISTS_STORAGE_KEY = 'iammusic_playlists_v1';
+const LEGACY_PLAYLISTS_STORAGE_KEY = 'iammusic_playlists_v1';
 const FAVORITES_ID = 'favorites';
 
 const DEFAULT_PLAYLISTS = [
@@ -16,23 +17,67 @@ const DEFAULT_PLAYLISTS = [
 
 export default function usePlaylists() {
   const [playlists, setPlaylists] = useState(DEFAULT_PLAYLISTS);
+  const [playbackQueueState, setPlaybackQueueState] = useState(null);
   const [loaded, setLoaded] = useState(false);
+  const [error, setError] = useState(null);
+
+  const reportError = useCallback((operationError) => {
+    const message = operationError?.message || 'Playlist data could not be saved.';
+    setError(message);
+    console.error('Playlist persistence failed:', operationError);
+  }, []);
+
+  const refreshPlaylists = useCallback(async () => {
+    const savedPlaylists = await songLibraryService.getPlaylists();
+    setPlaylists(savedPlaylists);
+    return savedPlaylists;
+  }, []);
 
   useEffect(() => {
     let active = true;
     (async () => {
+      let legacyAvailable = false;
+      let legacyPlaylists = [];
+      let legacyRaw = null;
+      let legacyReadError = null;
       try {
-        const raw = await AsyncStorage.getItem(PLAYLISTS_STORAGE_KEY);
-        if (!active) return;
-        if (raw) {
-          const parsed = JSON.parse(raw);
-          if (Array.isArray(parsed) && parsed.length) {
-            const hasFav = parsed.some(p => p.id === FAVORITES_ID);
-            setPlaylists(hasFav ? parsed : [DEFAULT_PLAYLISTS[0], ...parsed]);
+        legacyRaw = await AsyncStorage.getItem(LEGACY_PLAYLISTS_STORAGE_KEY);
+        legacyAvailable = true;
+        if (legacyRaw) {
+          const parsed = JSON.parse(legacyRaw);
+          if (Array.isArray(parsed)) legacyPlaylists = parsed;
+          else throw new Error('Stored playlists have an unexpected format.');
+        }
+      } catch (loadError) {
+        legacyReadError = loadError;
+      }
+
+      try {
+        let cleanupError = null;
+        if (legacyAvailable) {
+          await songLibraryService.migrateLegacyPlaylists(legacyPlaylists);
+          if (legacyRaw) {
+            try {
+              await AsyncStorage.removeItem(LEGACY_PLAYLISTS_STORAGE_KEY);
+            } catch (removeError) {
+              cleanupError = removeError;
+            }
           }
         }
-      } catch {
-        // Keep defaults on storage parse failure
+        const [savedPlaylists, savedQueueState] = await Promise.all([
+          songLibraryService.getPlaylists(),
+          songLibraryService.getPlaybackQueueState(),
+        ]);
+        if (!active) return;
+        setPlaylists(savedPlaylists);
+        setPlaybackQueueState(savedQueueState);
+        setError(legacyReadError
+          ? `Legacy playlists could not be read: ${legacyReadError.message}`
+          : cleanupError
+            ? `Playlists were imported, but old local data could not be cleaned up: ${cleanupError.message}`
+            : null);
+      } catch (loadError) {
+        if (active) reportError(loadError);
       } finally {
         if (active) setLoaded(true);
       }
@@ -40,102 +85,133 @@ export default function usePlaylists() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [reportError]);
 
-  const persist = useCallback((nextPlaylists) => {
-    AsyncStorage.setItem(PLAYLISTS_STORAGE_KEY, JSON.stringify(nextPlaylists)).catch(() => {});
-  }, []);
+  const mutate = useCallback(async (operation, fallback = false) => {
+    if (!loaded) {
+      setError('Playlists are still loading. Try again shortly.');
+      return fallback;
+    }
+    setError(null);
+    try {
+      const result = await operation();
+      try {
+        await refreshPlaylists();
+      } catch (refreshError) {
+        reportError(new Error(
+          `The playlist change was saved, but the list could not refresh: ${refreshError.message}`
+        ));
+      }
+      return result;
+    } catch (operationError) {
+      reportError(operationError);
+      return fallback;
+    }
+  }, [loaded, refreshPlaylists, reportError]);
 
   const createPlaylist = useCallback(
-    (name) => {
-      const trimmed = String(name || '').trim();
-      if (!trimmed) return null;
-      const newPlaylist = {
-        id: `pl_${Date.now()}`,
-        name: trimmed,
-        songIds: [],
-        isSystem: false,
-        createdAt: Date.now(),
-      };
-      setPlaylists(prev => {
-        const next = [...prev, newPlaylist];
-        persist(next);
-        return next;
-      });
-      return newPlaylist;
-    },
-    [persist]
+    name => mutate(() => songLibraryService.createPlaylist(name), null),
+    [mutate]
   );
-
+  const renamePlaylist = useCallback(
+    (playlistId, name) => mutate(async () => {
+      await songLibraryService.renamePlaylist(playlistId, name);
+      return true;
+    }, false),
+    [mutate]
+  );
   const deletePlaylist = useCallback(
-    (playlistId) => {
-      if (playlistId === FAVORITES_ID) return;
-      setPlaylists(prev => {
-        const next = prev.filter(p => p.id !== playlistId);
-        persist(next);
-        return next;
-      });
-    },
-    [persist]
+    playlistId => mutate(async () => {
+      await songLibraryService.deletePlaylist(playlistId);
+      return true;
+    }, false),
+    [mutate]
   );
-
   const toggleSongInPlaylist = useCallback(
-    (playlistId, songId) => {
-      const idStr = String(songId);
-      setPlaylists(prev => {
-        const next = prev.map(p => {
-          if (p.id !== playlistId) return p;
-          const exists = p.songIds.includes(idStr);
-          return {
-            ...p,
-            songIds: exists ? p.songIds.filter(id => id !== idStr) : [...p.songIds, idStr],
-          };
-        });
-        persist(next);
-        return next;
-      });
-    },
-    [persist]
+    (playlistId, songId) => mutate(
+      () => songLibraryService.toggleSongInPlaylist(playlistId, songId),
+      false
+    ),
+    [mutate]
+  );
+  const addSongsToPlaylist = useCallback(
+    (playlistId, songIds) => mutate(async () => {
+      await songLibraryService.addSongsToPlaylist(playlistId, songIds);
+      return true;
+    }, false),
+    [mutate]
+  );
+  const removeSongFromPlaylist = useCallback(
+    (playlistId, songId) => mutate(async () => {
+      await songLibraryService.removeSongFromPlaylist(playlistId, songId);
+      return true;
+    }, false),
+    [mutate]
+  );
+  const reorderPlaylistSongs = useCallback(
+    (playlistId, songIds) => mutate(async () => {
+      await songLibraryService.reorderPlaylistSongs(playlistId, songIds);
+      return true;
+    }, false),
+    [mutate]
   );
 
-  const addSongsToPlaylist = useCallback(
-    (playlistId, songIds) => {
-      const incoming = songIds.map(String);
-      setPlaylists(prev => {
-        const next = prev.map(p => {
-          if (p.id !== playlistId) return p;
-          const set = new Set(p.songIds);
-          for (const id of incoming) set.add(id);
-          return { ...p, songIds: Array.from(set) };
-        });
-        persist(next);
-        return next;
+  const replaceSongId = useCallback(async () => {
+    await mutate(refreshPlaylists, false);
+  }, [mutate, refreshPlaylists]);
+
+  const removeSongFromPlaylists = useCallback(async () => {
+    await mutate(refreshPlaylists, false);
+  }, [mutate, refreshPlaylists]);
+
+  const savePlaybackQueue = useCallback(async state => {
+    try {
+      await songLibraryService.savePlaybackQueueState(state);
+      setPlaybackQueueState({
+        playlistId: state?.playlistId || null,
+        queueSongIds: Array.from(new Set((state?.queueSongIds || []).map(String))),
+        currentSongId: state?.currentSongId || null,
+        isShuffle: !!state?.isShuffle,
+        repeatMode: ['off', 'all', 'one'].includes(state?.repeatMode)
+          ? state.repeatMode
+          : 'off',
       });
-    },
-    [persist]
-  );
+    } catch (saveError) {
+      reportError(saveError);
+    }
+  }, [reportError]);
 
   const isFavorite = useCallback(
-    (songId) => {
-      const fav = playlists.find(p => p.id === FAVORITES_ID);
-      return fav ? fav.songIds.includes(String(songId)) : false;
+    songId => {
+      const favorites = playlists.find(playlist => playlist.id === FAVORITES_ID);
+      return favorites ? favorites.songIds.includes(String(songId)) : false;
     },
     [playlists]
   );
 
   const toggleFavorite = useCallback(
-    (songId) => toggleSongInPlaylist(FAVORITES_ID, songId),
+    songId => toggleSongInPlaylist(FAVORITES_ID, songId),
     [toggleSongInPlaylist]
   );
 
   return {
     playlists,
     loaded,
+    error,
+    clearError: () => setError(null),
+    playbackQueueState,
+    savePlaybackQueue,
     createPlaylist,
+    renamePlaylist,
     deletePlaylist,
     toggleSongInPlaylist,
     addSongsToPlaylist,
+    removeSongFromPlaylist,
+    reorderPlaylistSongs,
+    replaceSongId,
+    removeSongFromPlaylists,
     isFavorite,
     toggleFavorite,
+    refreshPlaylists,
   };
 }
