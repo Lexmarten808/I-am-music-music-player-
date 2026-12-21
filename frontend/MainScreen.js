@@ -1,552 +1,829 @@
-// Main screen: displays song list, playback bar, and folder selection.
-// React and React Native primitives used across the component.
-import React, { useState, useRef, useEffect } from 'react';
-import { View, Text, TouchableOpacity, StyleSheet, FlatList, Image } from 'react-native';
-
-// UI sub-component that renders each song row.
-import SongItem from './SongItem';
-
-// Persistent storage for remembering last selected folder.
-import AsyncStorage from '@react-native-async-storage/async-storage';
-
-// Icon set used for the shuffle control.
-import { MaterialIcons } from '@expo/vector-icons';
-
-// Legacy FileSystem used to request directory permissions via SAF.
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Animated, BackHandler, StyleSheet, View } from 'react-native';
 import * as FileSystem from 'expo-file-system/legacy';
-
-// Refactored state/services for playback and library access.
 import useMusicLibrary from '../hooks/useMusicLibrary';
 import usePlayerControls from '../hooks/usePlayerControls';
-import { usePlayback } from './PlaybackContext';
+import usePlaylists from '../hooks/usePlaylists';
+import Song from '../classes/Song';
+import { usePlaybackState } from './PlaybackContext';
+import HeaderBar from './components/HeaderBar';
+import BottomTabBar from './components/BottomTabBar';
+import MiniPlayerBar from './components/MiniPlayerBar';
+import NowPlayingModal from './components/NowPlayingModal';
+import LibraryScreen from './screens/LibraryScreen';
+import PlaylistsScreen from './screens/PlaylistsScreen';
+import FoldersScreen from './screens/FoldersScreen';
+import MusicFileManagerScreen from './screens/MusicFileManagerScreen';
+import SettingsScreen from './screens/SettingsScreen';
+import { colors } from './theme';
 
+const TAB_TITLES = {
+  library: 'I am music',
+  playlists: 'Playlists',
+  folders: 'Music Folders',
+  manager: 'Music File Manager',
+  settings: 'Settings',
+};
+
+function shuffleSongs(songs) {
+  const shuffled = [...songs];
+  for (let index = shuffled.length - 1; index > 0; index--) {
+    const swapIndex = Math.floor(Math.random() * (index + 1));
+    [shuffled[index], shuffled[swapIndex]] = [shuffled[swapIndex], shuffled[index]];
+  }
+  return shuffled;
+}
 
 export default function MainScreen() {
-  const shuffleRef = useRef(false);
+  const [activeTab, setActiveTab] = useState('library');
+  const [isPlayerOpen, setIsPlayerOpen] = useState(false);
+  const [playbackContext, setPlaybackContext] = useState(null);
+  const [playbackQueueIds, setPlaybackQueueIds] = useState(null);
+  const [activePlaylistId, setActivePlaylistId] = useState(null);
+
+  const tabFade = useRef(new Animated.Value(1)).current;
   const songsRef = useRef([]);
+  const activeIndexRef = useRef(-1);
+  const shuffleRef = useRef(false);
+  const repeatModeRef = useRef('off');
+  const historyRef = useRef([]);
   const handleNextRef = useRef(null);
-  const seekBarWidthRef = useRef(0);
-  const seekPositionRef = useRef(0);
-  const didImmediateSeekRef = useRef(false);
-  const lastImmediateSeekRef = useRef(0);
+  const managerNavigationRef = useRef(null);
+  const playbackQueueRef = useRef([]);
+  const activePlaylistIdRef = useRef(null);
+  const playlistsRef = useRef([]);
+  const playbackRestoreCompletedRef = useRef(false);
 
-  const [loading, setLoading] = useState(false);
-  const loadingRef = useRef(new Set());
-  const [scanCount, setScanCount] = useState(0);
-  const [isShuffle, setIsShuffle] = useState(false);
-  const [isSeeking, setIsSeeking] = useState(false);
-  const [seekPosition, setSeekPosition] = useState(0);
-  const { state: playback, actions: playbackActions } = usePlayback();
-  const { songs, scanning, scanFolder, reload, loadCover, setSongs } = useMusicLibrary();
+  const { state: playback, actions: playbackActions } = usePlaybackState();
+  const {
+    songs,
+    loading,
+    scanning,
+    scanProgress,
+    error,
+    lastFolder,
+    scanFolder,
+    reload,
+    loadCover,
+    setSongs,
+    clearError,
+  } = useMusicLibrary();
   const player = usePlayerControls();
+  const {
+    playlists,
+    createPlaylist,
+    deletePlaylist,
+    toggleSongInPlaylist,
+    isFavorite,
+    toggleFavorite,
+    replaceSongId,
+    removeSongFromPlaylists,
+    renamePlaylist,
+    addSongsToPlaylist,
+    removeSongFromPlaylist,
+    reorderPlaylistSongs,
+    loaded: playlistsLoaded,
+    error: playlistError,
+    clearError: clearPlaylistError,
+    playbackQueueState,
+    savePlaybackQueue,
+  } = usePlaylists();
 
-  const currentSong = songs.find(s => String(s.id) === String(playback.activeSongId)) || null;
-  const currentIndex = playback.currentIndex;
-  const history = playback.history;
-  const isPlaying = playback.isPlaying;
-  const currentPosition = playback.position;
-  const currentDuration = playback.duration;
-  const displayPosition = isSeeking ? seekPosition : currentPosition;
-
-  const bindSongCallbacks = (song) => {
-    if (!song) return;
-    if (typeof song.setOnEnded === 'function') {
-      song.setOnEnded(async () => {
-        if (handleNextRef.current) {
-          await handleNextRef.current();
-        }
-      });
+  const songById = useMemo(() => {
+    const byId = new Map();
+    for (const song of songs) {
+      byId.set(String(song.id), song);
     }
-    if (typeof song.setOnProgress === 'function') {
-      song.setOnProgress((position, duration) => {
-        playbackActions.setPosition(position || 0);
-        if (duration) {
-          playbackActions.setDuration(duration);
-        }
-      });
-    }
-  };
+    return byId;
+  }, [songs]);
 
-  const formatTime = (seconds) => {
-    const safe = Number.isFinite(seconds) ? Math.max(0, Math.floor(seconds)) : 0;
-    const mins = Math.floor(safe / 60);
-    const secs = safe % 60;
-    return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
-  };
+  const playbackQueue = useMemo(() => {
+    if (!Array.isArray(playbackQueueIds)) return songs;
+    return playbackQueueIds
+      .map(id => songById.get(String(id)))
+      .filter(Boolean);
+  }, [playbackQueueIds, songById, songs]);
 
-  // Updates the seek bar while the user drags it and performs the actual seek on release.
-  const seekToPosition = async (x) => {
-    if (!currentSong || !currentDuration || seekBarWidthRef.current <= 0) return;
-    const nextPosition = Math.max(0, Math.min(currentDuration, (x / seekBarWidthRef.current) * currentDuration));
+  const favoriteSet = useMemo(() => {
+    const fav = playlists.find(p => p.id === 'favorites');
+    return new Set((fav?.songIds || []).map(String));
+  }, [playlists]);
 
-    console.log('[Seek] seekToPosition', {
-      x,
-      nextPosition,
-      seekBarWidth: seekBarWidthRef.current,
-      currentPosition,
-      currentDuration,
-      isSeeking,
-    });
+  const currentSong =
+    playback.activeSongId != null ? songById.get(String(playback.activeSongId)) || null : null;
 
-    setSeekPosition(nextPosition);
-    seekPositionRef.current = nextPosition;
+  const derivedIndex =
+    playback.activeSongId != null
+      ? playbackQueue.findIndex(song => String(song.id) === String(playback.activeSongId))
+      : -1;
 
-    if (!isSeeking) {
-      setIsSeeking(true);
-    }
-  };
-
-  const commitSeek = async () => {
-    if (!currentSong || !currentDuration) {
-      setIsSeeking(false);
-      return;
-    }
-    const nextPosition = Math.max(0, Math.min(currentDuration, seekPositionRef.current || 0));
-
-    // If we already performed an immediate seek and the requested position
-    // hasn't changed, skip doing a second native seek to avoid visual jitter.
-    if (didImmediateSeekRef.current && Math.abs((lastImmediateSeekRef.current || 0) - nextPosition) < 0.5) {
-      console.log('[Seek] commitSeek skipping duplicate seek', { nextPosition });
-      didImmediateSeekRef.current = false;
-      setIsSeeking(false);
-      return;
-    }
-
-    const start = Date.now();
-    console.log('[Seek] commitSeek start', { nextPosition, seekPosition: seekPositionRef.current, currentPosition });
-    try {
-      await player.seek(currentSong, nextPosition);
-      console.log('[Seek] commitSeek finished', { nextPosition, tookMs: Date.now() - start });
-    } catch (e) {
-      console.error('[Seek] commitSeek error', e);
-    }
-
-    didImmediateSeekRef.current = false;
-    setIsSeeking(false);
-  };
-
-  // Use responder props on the seek container instead of PanResponder to
-  // ensure simpler, more reliable touch handling inside the FlatList UI.
+  songsRef.current = songs;
+  playbackQueueRef.current = playbackQueue;
+  activePlaylistIdRef.current = activePlaylistId;
+  playlistsRef.current = playlists;
+  activeIndexRef.current = derivedIndex;
+  shuffleRef.current = playback.isShuffle;
+  repeatModeRef.current = playback.repeatMode;
+  historyRef.current = playback.history;
 
   useEffect(() => {
-    if (!isSeeking) {
-      setSeekPosition(currentPosition || 0);
+    if (playback.currentIndex !== derivedIndex) {
+      playbackActions.setIndex(derivedIndex);
     }
-  }, [currentPosition, isSeeking]);
+  }, [derivedIndex, playback.currentIndex, playbackActions]);
 
-  
+  // Subtle fade transition when switching navigation tabs
+  const handleSelectTab = useCallback(
+    (nextTab) => {
+      if (nextTab === activeTab) return;
+      tabFade.setValue(0.86);
+      setActiveTab(nextTab);
+      Animated.timing(tabFade, {
+        toValue: 1,
+        duration: 160,
+        useNativeDriver: true,
+      }).start();
+    },
+    [activeTab, tabFade]
+  );
 
+  // Android back button closes full player first, then returns to Library tab
+  useEffect(() => {
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (isPlayerOpen) {
+        setIsPlayerOpen(false);
+        return true;
+      }
+      if (activeTab === 'manager' && managerNavigationRef.current?.goBack()) {
+        return true;
+      }
+      if (activeTab !== 'library') {
+        handleSelectTab('library');
+        return true;
+      }
+      return false;
+    });
+    return () => sub.remove();
+  }, [isPlayerOpen, activeTab, handleSelectTab]);
 
-useEffect(() => {
-  songsRef.current = songs;
-  setScanCount(songs.length || 0);
-}, [songs]);
+  const bindSongCallbacks = useCallback(
+    (song) => {
+      if (!song) return;
+      if (typeof song.setOnEnded === 'function') {
+        song.setOnEnded(async () => {
+          if (repeatModeRef.current === 'one') {
+            await player.seek(song, 0).catch(() => {});
+            await player.play(song).catch(() => {});
+            return;
+          }
+          if (handleNextRef.current) {
+            await handleNextRef.current(true);
+          }
+        });
+      }
+    },
+    [player]
+  );
 
-  const handleSongPress = async (song) => {
-    const index = songs.findIndex(s => s.id === song.id);
+  const activatePlaybackQueue = useCallback(async (
+    queue,
+    playlistId,
+    isShuffle,
+    currentSongId
+  ) => {
+    const uniqueQueue = Array.from(new Map(
+      (queue || [])
+        .filter(song => song?.id && song?.uri)
+        .map(song => [String(song.id), song])
+    ).values());
+    await player.setQueue(uniqueQueue);
+    await player.setRepeatMode(repeatModeRef.current);
+    shuffleRef.current = isShuffle;
+    const ids = uniqueQueue.map(song => String(song.id));
+    playbackQueueRef.current = uniqueQueue;
+    activePlaylistIdRef.current = playlistId || null;
+    setPlaybackQueueIds(ids);
+    setActivePlaylistId(playlistId || null);
+    playbackActions.clearHistory();
+    playbackActions.setShuffle(isShuffle);
+    playbackActions.setIndex(
+      currentSongId ? ids.indexOf(String(currentSongId)) : -1
+    );
+    playbackRestoreCompletedRef.current = true;
+    await savePlaybackQueue({
+      playlistId: playlistId || null,
+      queueSongIds: ids,
+      currentSongId: currentSongId || null,
+      isShuffle,
+      repeatMode: repeatModeRef.current,
+    });
+    return uniqueQueue;
+  }, [playbackActions, player.setQueue, savePlaybackQueue]);
 
-    // same song → toggle
-    if (currentIndex === index) {
-      player.toggle(song).catch(() => {});
+  const playSongAtIndex = useCallback(async index => {
+    const list = playbackQueueRef.current;
+    const target = list[index];
+    if (!target) return;
+    playbackActions.setIndex(index);
+    bindSongCallbacks(target);
+    const activePlaylistId = activePlaylistIdRef.current;
+    const activePlaylist = playlistsRef.current.find(
+      playlist => playlist.id === activePlaylistId
+    );
+    setPlaybackContext(
+      activePlaylist
+        ? { songId: String(target.id), label: activePlaylist.name }
+        : null
+    );
+    await player.loadAndPlay(target).catch(playbackError => {
+      console.error('Could not play the selected track:', playbackError);
+    });
+  }, [bindSongCallbacks, playbackActions, player.loadAndPlay]);
+
+  const handleSelectSong = useCallback(async song => {
+    if (!song) return;
+    const queue = songsRef.current.some(item => String(item.id) === String(song.id))
+      ? songsRef.current
+      : [...songsRef.current, song];
+    try {
+      await activatePlaybackQueue(queue, null, false, song.id);
+      setPlaybackContext(null);
+      const currentIndex = activeIndexRef.current;
+      if (String(playback.activeSongId) === String(song.id) && currentIndex >= 0) {
+        await player.toggle(song);
+        return;
+      }
+      const targetIndex = playbackQueueRef.current.findIndex(
+        item => String(item.id) === String(song.id)
+      );
+      await playSongAtIndex(targetIndex);
+    } catch (playbackError) {
+      console.error('Could not prepare the library playback queue:', playbackError);
+    }
+  }, [
+    activatePlaybackQueue,
+    playback.activeSongId,
+    playSongAtIndex,
+    player.toggle,
+  ]);
+
+  const playPlaylist = useCallback(async (
+    playlistId,
+    playlistSongs,
+    startIndex = 0,
+    isShuffle = false
+  ) => {
+    const orderedQueue = isShuffle ? shuffleSongs(playlistSongs) : playlistSongs;
+    if (!orderedQueue.length) return;
+    const targetIndex = isShuffle
+      ? 0
+      : Math.max(0, Math.min(startIndex, orderedQueue.length - 1));
+    const target = orderedQueue[targetIndex];
+    try {
+      await activatePlaybackQueue(
+        orderedQueue,
+        playlistId,
+        isShuffle,
+        target?.id
+      );
+      await playSongAtIndex(targetIndex);
+    } catch (playbackError) {
+      console.error('Could not start playlist playback:', playbackError);
+    }
+  }, [activatePlaybackQueue, playSongAtIndex]);
+
+  const handleSelectPlaylistSong = useCallback((playlistId, playlistSongs, index) => {
+    const song = playlistSongs[index];
+    if (!song) return;
+    if (
+      activePlaylistIdRef.current === playlistId &&
+      String(playback.activeSongId) === String(song.id)
+    ) {
+      player.toggle(song).catch(playbackError => {
+        console.error('Could not toggle playlist playback:', playbackError);
+      });
+      return;
+    }
+    playPlaylist(playlistId, playlistSongs, index);
+  }, [playPlaylist, playback.activeSongId, player.toggle]);
+
+  const handleNext = useCallback(async (fromQueueEnd = false) => {
+    const list = playbackQueueRef.current;
+    if (!list.length) return;
+    const currentIndex = activeIndexRef.current;
+    if (currentIndex < 0) {
+      if (fromQueueEnd && repeatModeRef.current === 'off') {
+        playbackActions.setPlaying(false);
+        return;
+      }
+      await playSongAtIndex(0);
+      return;
+    }
+    if (shuffleRef.current) playbackActions.pushHistory(currentIndex);
+    let nextIndex = currentIndex + 1;
+    if (nextIndex >= list.length) {
+      if (repeatModeRef.current !== 'all') {
+        if (fromQueueEnd) playbackActions.setPlaying(false);
+        return;
+      }
+      nextIndex = 0;
+    }
+    if (nextIndex === currentIndex) {
+      const song = list[nextIndex];
+      await player.seek(song, 0);
+      await player.play(song);
+      return;
+    }
+    await playSongAtIndex(nextIndex);
+  }, [playSongAtIndex, playbackActions, player.play, player.seek]);
+
+  const handlePrev = useCallback(async () => {
+    const list = playbackQueueRef.current;
+    if (!list.length) return;
+    const currentIndex = activeIndexRef.current;
+    let previousIndex;
+    if (shuffleRef.current && historyRef.current.length) {
+      previousIndex = historyRef.current[historyRef.current.length - 1];
+      playbackActions.popHistory();
+    } else if (currentIndex <= 0) {
+      previousIndex = list.length - 1;
+    } else {
+      previousIndex = currentIndex - 1;
+    }
+    await playSongAtIndex(previousIndex);
+  }, [playSongAtIndex, playbackActions]);
+
+  handleNextRef.current = handleNext;
+
+  const handleShufflePlay = useCallback(async () => {
+    const queue = shuffleSongs(songsRef.current);
+    if (!queue.length) return;
+    try {
+      await activatePlaybackQueue(queue, null, true, queue[0].id);
+      await playSongAtIndex(0);
+    } catch (playbackError) {
+      console.error('Could not start shuffled playback:', playbackError);
+    }
+  }, [activatePlaybackQueue, playSongAtIndex]);
+
+  const handleToggleShuffle = useCallback(async () => {
+    const currentQueue = playbackQueueRef.current;
+    if (!currentQueue.length) {
+      playbackActions.toggleShuffle();
+      return;
+    }
+    const enableShuffle = !shuffleRef.current;
+    const currentSongId = playback.activeSongId;
+    let nextQueue;
+    if (enableShuffle) {
+      const current = currentQueue.find(song =>
+        String(song.id) === String(currentSongId)
+      );
+      const remaining = currentQueue.filter(song =>
+        String(song.id) !== String(currentSongId)
+      );
+      nextQueue = current ? [current, ...shuffleSongs(remaining)] : shuffleSongs(currentQueue);
+    } else {
+      const playlist = playlistsRef.current.find(
+        item => item.id === activePlaylistIdRef.current
+      );
+      nextQueue = playlist
+        ? playlist.songIds.map(id => songById.get(String(id))).filter(Boolean)
+        : songsRef.current;
+    }
+    try {
+      await activatePlaybackQueue(
+        nextQueue,
+        activePlaylistIdRef.current,
+        enableShuffle,
+        currentSongId
+      );
+    } catch (playbackError) {
+      console.error('Could not update shuffle order:', playbackError);
+    }
+  }, [
+    activatePlaybackQueue,
+    playback.activeSongId,
+    playbackActions,
+    songById,
+  ]);
+
+  const handleCycleRepeat = useCallback(() => {
+    const nextMode = playback.repeatMode === 'off'
+      ? 'all'
+      : playback.repeatMode === 'all' ? 'one' : 'off';
+    playbackActions.setRepeatMode(nextMode);
+    player.setRepeatMode(nextMode).catch(repeatError => {
+      console.error('Could not apply repeat mode:', repeatError);
+    });
+  }, [playback.repeatMode, playbackActions, player.setRepeatMode]);
+
+  useEffect(() => {
+    if (!playlistsLoaded || loading || playbackRestoreCompletedRef.current || !songs.length) {
       return;
     }
 
-    // play new song
-    bindSongCallbacks(song);
-    player.loadAndPlay(song).catch(() => {});
-  };
+    const savedState = playbackQueueState;
+    const savedPlaylist = savedState?.playlistId
+      ? playlists.find(playlist => playlist.id === savedState.playlistId)
+      : null;
+    const playlistId = savedPlaylist?.id || null;
+    const availableIds = new Set(songs.map(song => String(song.id)));
+    let orderedIds = Array.isArray(savedState?.queueSongIds)
+      ? savedState.queueSongIds.map(String).filter(id => availableIds.has(id))
+      : [];
 
-// Next button logic: advances to the next track or picks a random one when shuffle is active.
-const handleNext = async () => {
-  if (!songs.length) return;
+    if (savedPlaylist) {
+      const membership = savedPlaylist.songIds
+        .map(String)
+        .filter(id => availableIds.has(id));
+      const membershipSet = new Set(membership);
+      orderedIds = [
+        ...orderedIds.filter(id => membershipSet.has(id)),
+        ...membership.filter(id => !orderedIds.includes(id)),
+      ];
+    } else {
+      orderedIds = [
+        ...orderedIds,
+        ...songs
+          .map(song => String(song.id))
+          .filter(id => !orderedIds.includes(id)),
+      ];
+    }
 
-  let nextIndex;
-
-  if (shuffleRef.current) {
-    do {
-    nextIndex = Math.floor(Math.random() * songs.length);
-  } while (nextIndex === currentIndex && songs.length > 1);
-
-    playbackActions.pushHistory(currentIndex);
-  } else {
-    nextIndex = (currentIndex + 1) % songs.length;
-  }
-
-  const nextSong = songs[nextIndex];
-
-  bindSongCallbacks(nextSong);
-  player.loadAndPlay(nextSong).catch(() => {});
-};
-
-// Previous button logic: uses history when shuffling or steps back in the list.
-
-const handlePrev = async () => {
-  if (!songs.length) return;
-
-  let prevIndex;
-
-  if (shuffleRef.current && history.length) {
-    prevIndex = history[history.length - 1];
+    const queue = orderedIds.map(id => songById.get(id)).filter(Boolean);
+    if (!queue.length) return;
+    playbackRestoreCompletedRef.current = true;
+    playbackQueueRef.current = queue;
+    activePlaylistIdRef.current = playlistId;
+    setPlaybackQueueIds(orderedIds);
+    setActivePlaylistId(playlistId);
+    playbackActions.setShuffle(!!savedState?.isShuffle);
+    shuffleRef.current = !!savedState?.isShuffle;
+    playbackActions.setRepeatMode(savedState?.repeatMode || 'off');
     playbackActions.clearHistory();
-  } else {
-    prevIndex =
-      currentIndex === 0 ? songs.length - 1 : currentIndex - 1;
-  }
+    player.restoreQueue(queue, savedState?.currentSongId || playback.activeSongId)
+      .then(() => player.setRepeatMode(savedState?.repeatMode || 'off'))
+      .then(() => savePlaybackQueue({
+        playlistId,
+        queueSongIds: orderedIds,
+        currentSongId: savedState?.currentSongId || playback.activeSongId,
+        isShuffle: !!savedState?.isShuffle,
+        repeatMode: savedState?.repeatMode || 'off',
+      }))
+      .catch(restoreError => {
+        console.error('Could not restore the saved playback queue:', restoreError);
+      });
+  }, [
+    loading,
+    playback.activeSongId,
+    playbackActions,
+    playbackQueueState,
+    player.restoreQueue,
+    player.setRepeatMode,
+    playlists,
+    playlistsLoaded,
+    savePlaybackQueue,
+    songById,
+    songs,
+  ]);
 
-  const prevSong = songs[prevIndex];
+  useEffect(() => {
+    if (!playbackRestoreCompletedRef.current || !activePlaylistId) return;
+    const playlist = playlists.find(item => item.id === activePlaylistId);
+    if (!playlist) {
+      const queue = songsRef.current;
+      const queueIds = queue.map(song => String(song.id));
+      playbackQueueRef.current = queue;
+      activePlaylistIdRef.current = null;
+      setActivePlaylistId(null);
+      setPlaybackQueueIds(queueIds);
+      player.setQueue(queue)
+        .then(() => savePlaybackQueue({
+          playlistId: null,
+          queueSongIds: queueIds,
+          currentSongId: playback.activeSongId,
+          isShuffle: false,
+          repeatMode: repeatModeRef.current,
+        }))
+        .catch(queueError => console.error('Could not replace the deleted playlist queue:', queueError));
+      playbackActions.setShuffle(false);
+      playbackActions.clearHistory();
+      return;
+    }
 
-  bindSongCallbacks(prevSong);
-  player.loadAndPlay(prevSong).catch(() => {});
-};
+    const availableIds = playlist.songIds
+      .map(String)
+      .filter(id => songById.has(id));
+    const availableSet = new Set(availableIds);
+    const currentIds = playbackQueueRef.current.map(song => String(song.id));
+    const isShuffle = shuffleRef.current;
+    const nextIds = isShuffle
+      ? [
+          ...currentIds.filter(id => availableSet.has(id)),
+          ...availableIds.filter(id => !currentIds.includes(id)),
+        ]
+      : availableIds;
+    if (nextIds.length === currentIds.length &&
+      nextIds.every((id, index) => id === currentIds[index])
+    ) return;
 
-handleNextRef.current = handleNext;
+    const queue = nextIds.map(id => songById.get(id)).filter(Boolean);
+    playbackQueueRef.current = queue;
+    setPlaybackQueueIds(nextIds);
+    playbackActions.clearHistory();
+    player.setQueue(queue)
+      .then(() => savePlaybackQueue({
+        playlistId: playlist.id,
+        queueSongIds: nextIds,
+        currentSongId: playback.activeSongId,
+        isShuffle,
+        repeatMode: repeatModeRef.current,
+      }))
+      .catch(queueError => console.error('Could not synchronize the active playlist queue:', queueError));
+  }, [
+    activePlaylistId,
+    playback.activeSongId,
+    playback.isShuffle,
+    playbackActions,
+    player.setQueue,
+    playlists,
+    savePlaybackQueue,
+    songById,
+  ]);
 
-
-// Folder selector: requests SAF directory permissions and triggers a fast scan.
-const seleccionarCarpeta = async () => {
-  const permissions = await FileSystem.StorageAccessFramework.requestDirectoryPermissionsAsync();
-  
-  if (permissions.granted) {
-    setLoading(true);
-    const folderUri = permissions.directoryUri;
-    
-    await scanFolder(folderUri, (updatedList) => {
-      setScanCount(updatedList.length || 0);
+  useEffect(() => {
+    if (!playbackRestoreCompletedRef.current || !playbackQueueIds) return;
+    savePlaybackQueue({
+      playlistId: activePlaylistId,
+      queueSongIds: playbackQueueIds,
+      currentSongId: playback.activeSongId,
+      isShuffle: playback.isShuffle,
+      repeatMode: playback.repeatMode,
     });
-    setLoading(false);
-  }
-};
+  }, [
+    activePlaylistId,
+    playback.activeSongId,
+    playback.isShuffle,
+    playback.repeatMode,
+    playbackQueueIds,
+    savePlaybackQueue,
+  ]);
 
+  const handleToggleCurrent = useCallback(() => {
+    if (!currentSong) return;
+    player.toggle(currentSong).catch(() => {});
+  }, [currentSong, player]);
 
+  const handleSeek = useCallback(
+    async (song, position) => {
+      await player.seek(song, position).catch(() => {});
+    },
+    [player]
+  );
 
+  const handlePickFolder = useCallback(async () => {
+    const permissions = await FileSystem.StorageAccessFramework.requestDirectoryPermissionsAsync();
+    if (permissions?.granted && permissions.directoryUri) {
+      await scanFolder(permissions.directoryUri);
+      handleSelectTab('library');
+    }
+  }, [scanFolder, handleSelectTab]);
 
-  const renderItem = ({ item }) => (
-  <SongItem 
-    item={item}
-    onPress={() => handleSongPress(item)}
-  />
-);
+  const handleChooseManagerFolder = useCallback(async () => {
+    try {
+      const permissions = await FileSystem.StorageAccessFramework.requestDirectoryPermissionsAsync(lastFolder);
+      if (!permissions?.granted || !permissions.directoryUri) return;
+      handleSelectTab('manager');
+      scanFolder(permissions.directoryUri);
+    } catch (folderError) {
+      console.error('Could not select the music directory:', folderError);
+    }
+  }, [handleSelectTab, lastFolder, scanFolder]);
 
-  // Debounced view handler to avoid flooding with loads while scrolling
-  const viewBufferRef = useRef(null);
-  const pendingVisibleRef = useRef([]);
+  const handleManagerLibraryChanged = useCallback(async (oldUri, updatedSong) => {
+    const oldId = String(oldUri);
+    const newId = String(updatedSong?.id || updatedSong?.uri || oldId);
+    if (updatedSong && newId !== oldId) replaceSongId(oldId, newId);
+    if (!updatedSong) removeSongFromPlaylists(oldId);
 
-// Dentro de MainScreen.js, modifica processVisibleItems:
+    const previousSong = songsRef.current.find(song =>
+      String(song.id) === oldId || String(song.uri) === oldId
+    );
+    const replacementSong = updatedSong && previousSong
+      ? new Song({ ...previousSong, ...updatedSong, id: newId, uri: newId })
+      : null;
+    const nextQueue = playbackQueueRef.current
+      .map(song => String(song.id) === oldId || String(song.uri) === oldId
+        ? replacementSong
+        : song)
+      .filter(Boolean);
+    playbackQueueRef.current = nextQueue;
+    setPlaybackQueueIds(previous => (
+      Array.isArray(previous) ? nextQueue.map(song => String(song.id)) : previous
+    ));
 
-const processVisibleItems = async () => {
-  const items = pendingVisibleRef.current.splice(0, pendingVisibleRef.current.length);
-  
-  for (const { item } of items) {
-    if (!item || loadingRef.current.has(item.id)) continue;
-
-    // Solo cargar si realmente dice "Loading..."
-    if (item.artist === 'Loading...') {
-      loadingRef.current.add(item.id);
-      
-      try {
-        const meta = await loadCover(item);
-        
-        if (meta) {
-          // IMPORTANTE: Actualizamos las propiedades del objeto EXISTENTE
-          // en lugar de crear un objeto Song nuevo.
-          item.title = meta.title;
-          item.artist = meta.artist;
-          item.album = meta.album;
-          item.cover = meta.cover;
-
-          // Forzamos un re-render simple de la lista
-          setSongs(prev => [...prev]);
-        }
-      } catch (e) {
-        console.warn('loadCoverOnDemand error', e);
-      } finally {
-        loadingRef.current.delete(item.id);
+    if (String(playback.activeSongId) === oldId) {
+      if (replacementSong && newId !== oldId) {
+        bindSongCallbacks(replacementSong);
+        playbackActions.setActiveSongId(newId);
+      } else if (!updatedSong) {
+        if (previousSong) player.stop(previousSong).catch(() => {});
+        playbackActions.setActiveSongId(null);
+        playbackActions.setPlaying(false);
+        playbackActions.setIndex(-1);
       }
     }
-  }
-};
 
-  const onViewableItemsChanged = useRef(({ viewableItems }) => {
-    // accumulate and debounce
-    pendingVisibleRef.current = pendingVisibleRef.current.concat(viewableItems);
-    if (viewBufferRef.current) clearTimeout(viewBufferRef.current);
-    viewBufferRef.current = setTimeout(() => { processVisibleItems(); viewBufferRef.current = null; }, 150);
-  }).current;
+    setSongs(previous => {
+      const index = previous.findIndex(song =>
+        String(song.id) === oldId || String(song.uri) === oldId
+      );
+      if (index < 0) return previous;
+      if (!updatedSong) return previous.filter((_, songIndex) => songIndex !== index);
+      return previous.map((song, songIndex) =>
+        songIndex === index
+          ? replacementSong || new Song({ ...song, ...updatedSong, id: newId })
+          : song
+      );
+    });
 
-  const viewabilityConfig = useRef({ itemVisiblePercentThreshold: 80 }).current;
+    try {
+      await player.setQueue(nextQueue);
+      await player.setRepeatMode(repeatModeRef.current);
+      if (
+        replacementSong &&
+        newId !== oldId &&
+        String(playback.activeSongId) === oldId
+      ) {
+        await player.loadAndPlay(replacementSong);
+      }
+    } catch (queueError) {
+      console.error('Could not synchronize playback after a file change:', queueError);
+    }
+  }, [
+    bindSongCallbacks,
+    playback.activeSongId,
+    playbackActions,
+    player,
+    removeSongFromPlaylists,
+    replaceSongId,
+    setSongs,
+  ]);
 
-  // Improve FlatList virtualization by providing item layout (fixed height)
-  const ITEM_HEIGHT = 70; // matches songCard padding + albumArt size
-  const getItemLayout = (_data, index) => ({ length: ITEM_HEIGHT, offset: ITEM_HEIGHT * index, index });
+  const handleRescanFolder = useCallback(async () => {
+    if (!lastFolder) return;
+    await scanFolder(lastFolder);
+  }, [lastFolder, scanFolder]);
+
+  const handleRefreshManagedLibrary = useCallback(async () => {
+    if (lastFolder) {
+      await scanFolder(lastFolder);
+    } else {
+      await reload();
+    }
+  }, [lastFolder, reload, scanFolder]);
+
+  const handleBatchMetadataLoaded = useCallback(() => {
+    setSongs(prev => [...prev]);
+  }, [setSongs]);
+
+  const handleToggleFavorite = useCallback(
+    (song) => {
+      if (!song?.id) return;
+      toggleFavorite(song.id);
+    },
+    [toggleFavorite]
+  );
+
+  const handleOpenFolders = useCallback(() => handleSelectTab('folders'), [handleSelectTab]);
+
   return (
     <View style={styles.container}>
-      <Text style={styles.header}>I am music</Text>
-      <Text style={{color: '#ccc', textAlign: 'center', marginBottom: 8}}>Songs: {scanCount}</Text>
-      
-      <TouchableOpacity style={styles.button} onPress={seleccionarCarpeta}>
-        <Text style={styles.buttonText}>
-          {loading ? "Scanning..." : "Select Music Folder"}
-        </Text>
-      </TouchableOpacity>
+      <HeaderBar title={TAB_TITLES[activeTab]} />
 
-      <FlatList
-        data={songs}
-        keyExtractor={(item, index) => item.id ? item.id.toString() : index.toString()}
-        renderItem={renderItem}
-        onViewableItemsChanged={onViewableItemsChanged}
-        viewabilityConfig={viewabilityConfig}
-        getItemLayout={getItemLayout}
-        
-        contentContainerStyle={{ paddingBottom: 100 }}
-        ListEmptyComponent={<Text style={{color: '#666', textAlign: 'center'}}>No hay canciones cargadas</Text>}
+      <Animated.View style={[styles.screenStage, { opacity: tabFade }]}>
+        {activeTab === 'library' && (
+          <LibraryScreen
+            songs={songs}
+            loading={loading}
+            scanning={scanning}
+            scanProgress={scanProgress}
+            error={error}
+            activeSongId={playback.activeSongId}
+            isPlaying={playback.isPlaying}
+            favoriteSet={favoriteSet}
+            onSelectSong={handleSelectSong}
+            onToggleFavorite={handleToggleFavorite}
+            onShufflePlay={handleShufflePlay}
+            onOpenFolders={handleOpenFolders}
+            onClearError={clearError}
+            onLoadCover={loadCover}
+            onBatchMetadataLoaded={handleBatchMetadataLoaded}
+          />
+        )}
+
+        {activeTab === 'playlists' && (
+          <PlaylistsScreen
+            songs={songs}
+            libraryRootUri={lastFolder}
+            playlists={playlists}
+            activeSongId={playback.activeSongId}
+            isPlaying={playback.isPlaying}
+            favoriteSet={favoriteSet}
+            onCreatePlaylist={createPlaylist}
+            onDeletePlaylist={deletePlaylist}
+            onRenamePlaylist={renamePlaylist}
+            onToggleSongInPlaylist={toggleSongInPlaylist}
+            onToggleFavorite={handleToggleFavorite}
+            onReorderPlaylistSongs={reorderPlaylistSongs}
+            onRemoveSongFromPlaylist={removeSongFromPlaylist}
+            onAddSongsToPlaylist={addSongsToPlaylist}
+            onPlayPlaylist={playPlaylist}
+            onSelectPlaylistSong={handleSelectPlaylistSong}
+            onShufflePlaylist={(playlistId, playlistSongs) =>
+              playPlaylist(playlistId, playlistSongs, 0, true)}
+            error={playlistError}
+            onClearError={clearPlaylistError}
+          />
+        )}
+
+        {activeTab === 'folders' && (
+          <FoldersScreen
+            lastFolder={lastFolder}
+            songCount={songs.length}
+            scanning={scanning}
+            scanProgress={scanProgress}
+            error={error}
+            onPickFolder={handlePickFolder}
+            onRescanFolder={handleRescanFolder}
+          />
+        )}
+
+        {activeTab === 'manager' && (
+          <MusicFileManagerScreen
+            rootUri={lastFolder}
+            songs={songs}
+            onChooseFolder={handleChooseManagerFolder}
+            onLibraryChanged={handleManagerLibraryChanged}
+            onRefreshLibrary={handleRefreshManagedLibrary}
+            navigationRef={managerNavigationRef}
+          />
+        )}
+
+        {activeTab === 'settings' && (
+          <SettingsScreen
+            songCount={songs.length}
+            playlistCount={playlists.length}
+            lastFolder={lastFolder}
+            onReloadCache={reload}
+            onOpenFolders={handleOpenFolders}
+          />
+        )}
+      </Animated.View>
+
+      <MiniPlayerBar
+        song={currentSong}
+        isPlaying={playback.isPlaying}
+        onPressOpen={() => setIsPlayerOpen(true)}
+        onPressPrevious={handlePrev}
+        onPressToggle={handleToggleCurrent}
+        onPressNext={handleNext}
       />
-      {currentSong && (
-  <View style={styles.playbackBar}>
-    <View style={styles.playbackTopRow}>
-      {currentSong.cover ? (
-        <Image source={{ uri: currentSong.cover }} style={styles.barCover} />
-      ) : (
-        <View style={[styles.barCover, styles.noCover]} />
-      )}
 
-      <View style={styles.barInfo}>
-        <Text style={styles.barTitle} numberOfLines={1}>
-          {currentSong.title}
-        </Text>
-        <Text style={styles.barArtist} numberOfLines={1}>
-          {currentSong.artist}
-        </Text>
-        <Text style={styles.barTime} numberOfLines={1}>
-          {formatTime(displayPosition)} / {formatTime(currentDuration || currentSong.duration || 0)}
-        </Text>
-      </View>
+      <BottomTabBar activeTab={activeTab} onSelectTab={handleSelectTab} />
 
-      <View style={styles.barControls}>
-        <TouchableOpacity style={styles.controlButtonSmall} onPress={handlePrev}>
-          <MaterialIcons name="skip-previous" size={22} color="#fff" />
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          style={styles.controlButtonLarge}
-          onPress={async () => {
-            player.toggle(currentSong).catch(() => {});
-          }}
-        >
-          <MaterialIcons
-            name={isPlaying ? 'pause' : 'play-arrow'}
-            size={28}
-            color="#fff"
-          />
-        </TouchableOpacity>
-
-        <TouchableOpacity style={styles.controlButtonSmall} onPress={handleNext}>
-          <MaterialIcons name="skip-next" size={22} color="#fff" />
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          style={styles.controlButtonSmall}
-          onPress={() => {
-            setIsShuffle(s => {
-              const next = !s;
-              shuffleRef.current = next;
-              return next;
-            });
-          }}
-        >
-          <MaterialIcons
-            name="shuffle"
-            size={20}
-            color={isShuffle ? '#7C3AED' : '#fff'}
-          />
-        </TouchableOpacity>
-      </View>
-    </View>
-
-    <View
-      style={styles.seekContainer}
-      onLayout={(event) => {
-        seekBarWidthRef.current = event.nativeEvent.layout.width;
-      }}
-      onStartShouldSetResponder={() => true}
-      onResponderGrant={async (evt) => {
-        const x = evt.nativeEvent.locationX;
-        console.log('[Seek] responderGrant', { x, seekBarWidth: seekBarWidthRef.current, currentPosition, currentDuration });
-        seekToPosition(x);
-        try {
-          if (currentSong && currentDuration && seekBarWidthRef.current > 0) {
-            const nextPosition = Math.max(0, Math.min(currentDuration, (x / seekBarWidthRef.current) * currentDuration));
-            const t0 = Date.now();
-            await player.seek(currentSong, nextPosition).catch((e) => { console.warn('[Seek] immediate seek error', e); });
-            console.log('[Seek] responderGrant seek done', { nextPosition, tookMs: Date.now() - t0 });
-            // Mark that we already requested a native seek for this interaction
-            didImmediateSeekRef.current = true;
-            lastImmediateSeekRef.current = nextPosition;
-          }
-        } catch (e) {
-          console.warn('[Seek] responderGrant error', e);
+      <NowPlayingModal
+        visible={isPlayerOpen && !!currentSong}
+        song={currentSong}
+        isPlaying={playback.isPlaying}
+        contextLabel={
+          playbackContext?.songId === String(currentSong?.id)
+            ? playbackContext.label
+            : null
         }
-      }}
-      onResponderMove={(evt) => {
-        const x = evt.nativeEvent.locationX;
-        // log less frequently to avoid flooding: only when moved by >3px
-        seekToPosition(x);
-      }}
-      onResponderRelease={() => {
-        console.log('[Seek] responderRelease');
-        commitSeek();
-      }}
-      onResponderTerminate={() => {
-        console.log('[Seek] responderTerminate');
-        commitSeek();
-      }}
-    >
-      <View style={styles.seekTrack} />
-      <View
-        style={[
-          styles.seekProgress,
-          {
-            width:
-              currentDuration > 0
-                ? `${Math.min(100, Math.max(0, (displayPosition / currentDuration) * 100))}%`
-                : '0%',
-          },
-        ]}
+        isShuffle={playback.isShuffle}
+        repeatMode={playback.repeatMode}
+        isFavorite={currentSong ? isFavorite(currentSong.id) : false}
+        onClose={() => setIsPlayerOpen(false)}
+        onTogglePlay={handleToggleCurrent}
+        onNext={() => handleNext(false)}
+        onPrev={handlePrev}
+        onSeek={handleSeek}
+        onToggleShuffle={handleToggleShuffle}
+        onCycleRepeat={handleCycleRepeat}
+        onToggleFavorite={handleToggleFavorite}
       />
-      <View
-        style={[
-          styles.seekThumb,
-          {
-            left:
-              currentDuration > 0
-                ? `${Math.min(100, Math.max(0, (displayPosition / currentDuration) * 100))}%`
-                : '0%',
-          },
-        ]}
-      />
-    </View>
-  </View>
-)}
     </View>
   );
 }
 
-// STYLES...
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#121212', paddingTop: 50 },
-  header: { fontSize: 24, color: '#fff', fontWeight: 'bold', textAlign: 'center', marginBottom: 20 },
-  button: { backgroundColor: '#7C3AED', padding: 15, borderRadius: 25, marginHorizontal: 50, marginBottom: 20 },
-  buttonText: { color: '#fff', fontWeight: 'bold', textAlign: 'center' },
-  songCard: { flexDirection: 'row', padding: 10, alignItems: 'center', borderBottomWidth: 0.5, borderBottomColor: '#333' },
-  albumArt: { width: 50, height: 50, borderRadius: 5, backgroundColor: '#333' },
-  songInfo: { marginLeft: 15, flex: 1 },
-  title: { color: '#fff', fontSize: 16, fontWeight: 'bold' },
-  artist: { color: '#aaa', fontSize: 14 },
-  duration: { color: '#666', fontSize: 12 }
-  ,
-  playbackBar: {
-    position: 'absolute',
-    left: 0,
-    right: 0,
-    bottom: 0,
-    minHeight: 118,
-    backgroundColor: '#181818',
-    borderTopColor: '#222',
-    borderTopWidth: 1,
-    paddingTop: 10,
-    paddingHorizontal: 10,
-    paddingBottom: 10
+  container: {
+    flex: 1,
+    backgroundColor: colors.bgPrimary,
   },
-  playbackTopRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
+  screenStage: {
+    flex: 1,
   },
-  controlButtonSmall: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
-    backgroundColor: 'transparent',
-    borderWidth: 1,
-    borderColor: '#2b2b2b',
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginHorizontal: 2
-  },
-  controlButtonLarge: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
-    backgroundColor: '#7C3AED',
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginHorizontal: 2
-  },
-  seekContainer: {
-    height: 18,
-    marginTop: 10,
-    justifyContent: 'center',
-  },
-  seekTrack: {
-    height: 3,
-    borderRadius: 999,
-    backgroundColor: '#2b2b2b',
-    width: '100%',
-  },
-  seekProgress: {
-    position: 'absolute',
-    left: 0,
-    height: 3,
-    borderRadius: 999,
-    backgroundColor: '#7C3AED',
-  },
-  seekThumb: {
-    position: 'absolute',
-    top: 4,
-    width: 11,
-    height: 11,
-    marginLeft: -5.5,
-    borderRadius: 999,
-    backgroundColor: '#fff',
-    borderWidth: 2,
-    borderColor: '#7C3AED',
-  },
-  barCover: {
-    width: 42,
-    height: 42,
-    borderRadius: 6,
-    backgroundColor: '#333'
-},
-
-noCover: {
-  backgroundColor: '#222'
-},
-
-barInfo: {
-  flex: 1,
-  marginHorizontal: 6
-},
-
-barTitle: {
-  color: '#fff',
-  fontSize: 13,
-  fontWeight: 'bold'
-},
-
-barArtist: {
-  color: '#aaa',
-  fontSize: 11
-},
-
-barTime: {
-  color: '#8f8f8f',
-  fontSize: 10,
-  marginTop: 1
-},
-
-barControls: {
-  flexDirection: 'row',
-  alignItems: 'center',
-  gap: 8
-},
-
 });

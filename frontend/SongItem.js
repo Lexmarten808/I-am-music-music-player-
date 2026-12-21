@@ -1,82 +1,128 @@
-// Small presentational component that renders a single song row in the list.
-// Uses a lightweight local state to hide broken/missing artwork images.
-import React, { useState } from 'react';
-import { View, Text, Image, StyleSheet, TouchableOpacity } from 'react-native';
+import React from 'react';
+import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { MaterialIcons } from '@expo/vector-icons';
+import ArtworkImage from './components/ArtworkImage';
+import { colors, layout, radii, spacing, typography } from './theme';
 
-// Props:
-// - `item`: plain object representing a song (id, title, artist, cover, uri, ...)
-// - `onPress`: callback invoked when the row is tapped (usually starts playback)
-function SongItem({ item, onPress }) {
-  // Track whether loading the remote image failed so we can show a placeholder.
-  const [imgError, setImgError] = useState(false);
+function SongItem({
+  item,
+  title,
+  artist,
+  cover,
+  isActive = false,
+  isPlaying = false,
+  isFavorite = false,
+  onPress,
+  onLongPress,
+  onPressOut,
+  onToggleFavorite,
+}) {
+  const displayTitle = title ?? item?.title ?? 'Unknown Title';
+  const displayArtist = artist ?? item?.artist ?? 'Unknown Artist';
+  const displayCover = cover ?? item?.cover ?? null;
 
   return (
-    // Make the whole row tappable; parent passes the onPress handler.
-    <TouchableOpacity onPress={onPress} activeOpacity={0.7}>
-      <View style={styles.songCard}>
-        {/* Artwork: show remote image when available, otherwise a placeholder box */}
-        {item.cover && !imgError ? (
-          <Image
-            source={{ uri: item.cover }}
-            style={styles.albumArt}
-            // If image fails to load (bad URI/data), flip the error flag.
-            onError={() => setImgError(true)}
-          />
-        ) : (
-          <View style={[styles.albumArt, styles.placeholder]}>
-            <Text style={styles.placeholderText}>No Art</Text>
-          </View>
-        )}
+    <TouchableOpacity
+      onPress={() => onPress?.(item)}
+      onLongPress={onLongPress}
+      onPressOut={onPressOut}
+      activeOpacity={0.72}
+      style={[styles.row, isActive && styles.rowActive]}
+    >
+      <ArtworkImage uri={displayCover} size={48} borderRadius={radii.sm} />
 
-        {/* Title / artist info column */}
-        <View style={styles.songInfo}>
-          <Text style={styles.title} numberOfLines={1}>
-            {item.title}
-          </Text>
-          <Text style={styles.artist} numberOfLines={1}>
-            {item.artist}
+      <View style={styles.info}>
+        <Text
+          style={[styles.title, isActive && styles.titleActive]}
+          numberOfLines={1}
+        >
+          {displayTitle}
+        </Text>
+        <View style={styles.metaRow}>
+          {isActive && (
+            <MaterialIcons
+              name={isPlaying ? 'graphic-eq' : 'pause-circle-filled'}
+              size={14}
+              color={colors.accentBright}
+              style={styles.activeIcon}
+            />
+          )}
+          <Text
+            style={[styles.artist, isActive && styles.artistActive]}
+            numberOfLines={1}
+          >
+            {displayArtist}
           </Text>
         </View>
       </View>
+
+      {typeof onToggleFavorite === 'function' && (
+        <TouchableOpacity
+          onPress={() => onToggleFavorite(item)}
+          hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+          activeOpacity={0.7}
+          style={styles.actionBtn}
+        >
+          <MaterialIcons
+            name={isFavorite ? 'favorite' : 'favorite-border'}
+            size={19}
+            color={isFavorite ? colors.accentBright : colors.textMuted}
+          />
+        </TouchableOpacity>
+      )}
     </TouchableOpacity>
   );
 }
 
 const styles = StyleSheet.create({
-  songCard: {
+  row: {
+    height: layout.songItemHeight,
     flexDirection: 'row',
-    padding: 10,
     alignItems: 'center',
-    borderBottomWidth: 0.5,
-    borderBottomColor: '#333'
+    paddingHorizontal: spacing.lg,
+    gap: spacing.md,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.borderSubtle,
+    backgroundColor: colors.bgPrimary,
   },
-  albumArt: {
-    width: 50,
-    height: 50,
-    borderRadius: 5,
-    backgroundColor: '#333'
+  rowActive: {
+    backgroundColor: colors.accentSubtle,
+    borderLeftWidth: 3,
+    borderLeftColor: colors.accent,
+    paddingLeft: spacing.lg - 3,
   },
-  placeholder: {
+  info: {
+    flex: 1,
     justifyContent: 'center',
-    alignItems: 'center'
-  },
-  placeholderText: {
-    color: '#666',
-    fontSize: 10
-  },
-  songInfo: {
-    marginLeft: 15,
-    flex: 1
   },
   title: {
-    color: '#fff',
-    fontSize: 16,
-    fontWeight: 'bold'
+    ...typography.trackTitle,
+  },
+  titleActive: {
+    color: colors.accentSoft,
+  },
+  metaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginTop: 3,
+  },
+  activeIcon: {
+    marginRight: 5,
   },
   artist: {
-    color: '#aaa',
-    fontSize: 14
-  }
+    ...typography.trackArtist,
+    flex: 1,
+  },
+  artistActive: {
+    color: colors.textPrimary,
+  },
+  actionBtn: {
+    width: 36,
+    height: 36,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: radii.pill,
+  },
 });
 
 export default React.memo(SongItem);
